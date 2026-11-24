@@ -2187,8 +2187,12 @@ bool MDA_IO<T_real>::load_henke_from_xdr(const std::string& filename)
             return false;
         }
 
+        // The file stores the number of populated extra-energy points for
+        // this element, not an element index. The three arrays below remain
+        // padded to num_extra_energies entries in the XDR payload.
         int element_n;
-        if (xdr_int32_t(xdrstream, &element_n) == 0 || element_n != i + 1)
+        if (xdr_int32_t(xdrstream, &element_n) == 0 ||
+            element_n < 0 || element_n > num_extra_energies)
         {
             close_xdr_file();
             return false;
