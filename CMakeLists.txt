@@ -374,6 +374,7 @@ set(XRF_IO_HEADERS
 	src/workflow/xrf/spectra_net_streamer.h
   src/core/process_streaming.h
   src/core/process_whole.h
+  src/core/element_statistics.h
 )
 
 set(XRF_IO_SOURCE
@@ -395,6 +396,7 @@ set(XRF_IO_SOURCE
     src/workflow/xrf/spectra_stream_saver.cpp
     src/workflow/xrf/spectra_net_streamer.cpp
     src/core/process_whole.cpp
+    src/core/element_statistics.cpp
     )
 
 IF(BUILD_STATIC)

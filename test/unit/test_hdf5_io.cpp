@@ -16,8 +16,11 @@
 #include <hdf5.h>
 
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <vector>
 
+#include "core/element_statistics.h"
 #include "io/file/hdf5_io.h"
 #include "data_struct/spectra_volume.h"
 #include "data_struct/spectra.h"
@@ -107,6 +110,89 @@ static int make_maps_raw_h5(const std::string& path, const MapsRawParams& p)
     H5Gclose(grp);
     H5Fclose(fid);
     return 0;
+}
+
+static hid_t make_group(hid_t parent, const char* name)
+{
+    return H5Gcreate2(parent, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+}
+
+static int write_fixed_strings(hid_t parent, const char* name,
+                               const std::vector<std::string>& values,
+                               const std::vector<hsize_t>& dims)
+{
+    hid_t type = H5Tcopy(H5T_C_S1);
+    if (type < 0 || H5Tset_size(type, 16) < 0) return -1;
+    hid_t space = H5Screate_simple(static_cast<int>(dims.size()), dims.data(), nullptr);
+    hid_t dataset = H5Dcreate2(parent, name, type, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    std::vector<char> data(values.size() * 16, 0);
+    for (size_t i = 0; i < values.size(); i++)
+        values[i].copy(data.data() + i * 16, 15);
+    int result = dataset < 0 ? -1 : H5Dwrite(dataset, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, data.data());
+    if (dataset >= 0) H5Dclose(dataset);
+    if (space >= 0) H5Sclose(space);
+    H5Tclose(type);
+    return result;
+}
+
+static int write_double_dataset(hid_t parent, const char* name,
+                                const std::vector<double>& values,
+                                const std::vector<hsize_t>& dims)
+{
+    hid_t space = H5Screate_simple(static_cast<int>(dims.size()), dims.data(), nullptr);
+    hid_t dataset = H5Dcreate2(parent, name, H5T_NATIVE_DOUBLE, space,
+                               H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    int result = dataset < 0 ? -1 : H5Dwrite(dataset, H5T_NATIVE_DOUBLE,
+                                              H5S_ALL, H5S_ALL, H5P_DEFAULT, values.data());
+    if (dataset >= 0) H5Dclose(dataset);
+    if (space >= 0) H5Sclose(space);
+    return result;
+}
+
+static int make_analyzed_statistics_h5(const std::string& path)
+{
+    hid_t file = H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+    if (file < 0) return -1;
+    hid_t maps = make_group(file, "MAPS");
+    hid_t analyzed = make_group(maps, "XRF_Analyzed");
+    hid_t fitted = make_group(analyzed, "Fitted");
+    hid_t scalers = make_group(maps, "Scalers");
+    hid_t quantification = make_group(maps, "Quantification");
+    hid_t calibration = make_group(quantification, "Calibration");
+    hid_t quant_fitted = make_group(calibration, "Fitted");
+    if (maps < 0 || analyzed < 0 || fitted < 0 || scalers < 0 || quantification < 0 ||
+        calibration < 0 || quant_fitted < 0)
+    {
+        H5Fclose(file);
+        return -1;
+    }
+
+    int result = 0;
+    result |= write_fixed_strings(fitted, "Channel_Names", {"Fe", "Compton"}, {2});
+    result |= write_double_dataset(fitted, "Counts_Per_Sec",
+                                   {2, 4, 6, 8, 100, 100, 100, 100}, {2, 2, 2});
+    result |= write_fixed_strings(scalers, "Names", {"SR_Current", "US_IC", "DS_IC"}, {3});
+    result |= write_double_dataset(scalers, "Values",
+                                   {1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4}, {3, 2, 2});
+
+    const std::vector<std::string> labels = {"Fe", "", "", "", "", ""};
+    result |= write_fixed_strings(quant_fitted, "Calibration_Curve_Labels", labels, {3, 2});
+    result |= write_double_dataset(quant_fitted, "Calibration_Curve_SR_Current",
+                                   {2, 0, 0, 0, 0, 0}, {3, 2});
+    result |= write_double_dataset(quant_fitted, "Calibration_Curve_US_IC",
+                                   {2, 0, 0, 0, 0, 0}, {3, 2});
+    result |= write_double_dataset(quant_fitted, "Calibration_Curve_DS_IC",
+                                   {2, 0, 0, 0, 0, 0}, {3, 2});
+
+    H5Gclose(quant_fitted);
+    H5Gclose(calibration);
+    H5Gclose(quantification);
+    H5Gclose(scalers);
+    H5Gclose(fitted);
+    H5Gclose(analyzed);
+    H5Gclose(maps);
+    H5Fclose(file);
+    return result;
 }
 
 // ============================================================
@@ -745,4 +831,73 @@ TEST_F(HDF5_IO_Test, LoadSpectraVolumeEmdWithCallback_EmptyH5File_ReturnsFalse)
         [](size_t, size_t, size_t, size_t, size_t, data_struct::Spectra<float>* s, void*) { delete s; };
 
     EXPECT_FALSE(io()->load_spectra_volume_emd_with_callback(path, {0}, cb, nullptr));
+}
+
+// ============================================================
+// generate_element_statistics
+// ============================================================
+
+TEST_F(HDF5_IO_Test, GenerateElementStatistics_FullMapAndRoiWithThreeNormalizers)
+{
+    std::filesystem::create_directories(tmp_dir / "img.dat");
+    std::filesystem::create_directories(tmp_dir / "rois");
+    ASSERT_EQ(0, make_analyzed_statistics_h5((tmp_dir / "img.dat/scan.mda.h50").string()));
+
+    {
+        std::ofstream roi(tmp_dir / "rois/scan.r0i");
+        ASSERT_TRUE(roi.is_open());
+        roi << R"({"MAPS_ROIS":[{"Name":"selected","Pixel_Loc":[[0,0],[1,1],[0,0],[99,99]]}]})";
+    }
+
+    data_struct::Analysis_Job<double> job;
+    job.output_dir = tmp_dir.string() + DIR_END_CHAR;
+    job.dataset_files = { "scan.mda" };
+    job.detector_num_arr = { 0 };
+    ASSERT_TRUE(generate_element_statistics(job));
+
+    std::ifstream csv(tmp_dir / "element_statistics.csv");
+    ASSERT_TRUE(csv.is_open());
+    std::stringstream contents;
+    contents << csv.rdbuf();
+    const std::string text = contents.str();
+
+    EXPECT_NE(text.find("# counts/s"), std::string::npos);
+    EXPECT_NE(text.find("scan.mda,0,Fitted,ALL,Fe,,4,20,5,2.2360679774997898,2,8"), std::string::npos);
+    EXPECT_NE(text.find("scan.mda,0,Fitted,selected,Fe,,2,10,5,3,2,8"), std::string::npos);
+    EXPECT_NE(text.find("# ug/cm2"), std::string::npos);
+    EXPECT_NE(text.find("scan.mda,0,Fitted,ALL,Fe,SR_Current,4,10,2.5"), std::string::npos);
+    EXPECT_NE(text.find("scan.mda,0,Fitted,ALL,Fe,US_IC,4,5,1.25"), std::string::npos);
+    EXPECT_NE(text.find("scan.mda,0,Fitted,ALL,Fe,DS_IC,4,2.5,0.625"), std::string::npos);
+    EXPECT_EQ(text.find("Compton"), std::string::npos);
+}
+
+TEST_F(HDF5_IO_Test, GenerateElementStatistics_RespectsDetectorSelection)
+{
+    std::filesystem::create_directories(tmp_dir / "img.dat");
+    ASSERT_EQ(0, make_analyzed_statistics_h5((tmp_dir / "img.dat/scan.mda.h50").string()));
+
+    data_struct::Analysis_Job<double> job;
+    job.output_dir = tmp_dir.string() + DIR_END_CHAR;
+    job.dataset_files = { "scan.mda" };
+    job.detector_num_arr = { 1 };
+    EXPECT_FALSE(generate_element_statistics(job));
+    EXPECT_FALSE(std::filesystem::exists(tmp_dir / "element_statistics.csv"));
+}
+
+TEST_F(HDF5_IO_Test, GenerateElementStatistics_WithoutFilesDiscoversAnalyzedDatasets)
+{
+    std::filesystem::create_directories(tmp_dir / "img.dat");
+    ASSERT_EQ(0, make_analyzed_statistics_h5((tmp_dir / "img.dat/first.mda.h50").string()));
+    ASSERT_EQ(0, make_analyzed_statistics_h5((tmp_dir / "img.dat/second.mda.h50").string()));
+
+    data_struct::Analysis_Job<double> job;
+    job.output_dir = tmp_dir.string() + DIR_END_CHAR;
+    job.detector_num_arr = { 0 };
+    ASSERT_TRUE(generate_element_statistics(job));
+
+    std::ifstream csv(tmp_dir / "element_statistics.csv");
+    std::stringstream contents;
+    contents << csv.rdbuf();
+    EXPECT_NE(contents.str().find("first.mda,0,Fitted,ALL,Fe"), std::string::npos);
+    EXPECT_NE(contents.str().find("second.mda,0,Fitted,ALL,Fe"), std::string::npos);
 }
