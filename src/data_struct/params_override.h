@@ -47,9 +47,14 @@
 #define PARAMS_OVERRIDE_H
 
 
-#include <map>
-#include <string>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <list>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
 #include "core/defines.h"
 
 #include "data_struct/fit_parameters.h"
@@ -132,24 +137,69 @@ public:
 		elements_to_fit.clear();
     }
 
-	void _parse_ratios(std::vector<std::string> &branching_ratio_shell, int amt)
+	bool _parse_ratio_values(const std::string& entry, int amt, std::string& el_name,
+							 std::vector<T_real>& factors)
 	{
-		for (const auto& itr : branching_ratio_shell)
+		if (amt <= 0)
 		{
-            std::istringstream f(itr);
-			std::string s;
+			return false;
+		}
+
+		std::istringstream input(entry);
+		std::string ignored_prefix;
+		if (!std::getline(input, ignored_prefix, ':') ||
+			!std::getline(input, el_name, ','))
+		{
+			return false;
+		}
+		el_name.erase(std::remove_if(el_name.begin(), el_name.end(),
+			[](unsigned char ch) { return std::isspace(ch) != 0; }), el_name.end());
+		if (el_name.empty())
+		{
+			return false;
+		}
+
+		factors.clear();
+		factors.reserve(static_cast<size_t>(amt));
+		for (int i = 0; i < amt; i++)
+		{
+			std::string value;
+			if (!std::getline(input, value, ','))
+			{
+				return false;
+			}
+
+			std::istringstream value_input(value);
+			T_real factor = 0;
+			if (!(value_input >> factor))
+			{
+				return false;
+			}
+			value_input >> std::ws;
+			if (!value_input.eof() || !std::isfinite(factor))
+			{
+				return false;
+			}
+			factors.push_back(factor);
+		}
+		input >> std::ws;
+		return input.eof();
+	}
+
+	void _parse_ratios(const std::vector<std::string>& branching_ratio_shell, int amt)
+	{
+		for (const auto& entry : branching_ratio_shell)
+		{
 			std::string el_name;
-            std::getline(f, s, ':');
-            std::getline(f, el_name, ',');
-			el_name.erase(std::remove_if(el_name.begin(), el_name.end(), ::isspace), el_name.end());
-
-
+			std::vector<T_real> factors;
+			if (!_parse_ratio_values(entry, amt, el_name, factors))
+			{
+				logW << "Ignoring malformed branching-ratio entry: " << entry << "\n";
+				continue;
+			}
 			for (int i = 0; i < amt; i++)
 			{
-				T_real factor = 1.0;
-				std::getline(f, s, ',');
-				factor = parse_input_real<T_real>(s);
-				branching_ratios[el_name][i] = factor;
+				branching_ratios[el_name][i] = factors[static_cast<size_t>(i)];
 			}
 		}
 	}
@@ -157,19 +207,18 @@ public:
 	void parse_and_gen_branching_ratios()
 	{
 		branching_ratios.clear();
-		for (const auto& itr : branching_family_L)
+		for (const auto& entry : branching_family_L)
 		{
-			std::istringstream f(itr);
-			std::string s;
 			std::string el_name;
-			std::getline(f, s, ':');
-			std::getline(f, el_name, ',');
-			el_name.erase(std::remove_if(el_name.begin(), el_name.end(), ::isspace), el_name.end());
+			std::vector<T_real> factors;
+			if (!_parse_ratio_values(entry, 3, el_name, factors))
+			{
+				logW << "Ignoring malformed branching-family entry: " << entry << "\n";
+				continue;
+			}
 
-			T_real factor;
 			// 1
-			std::getline(f, s, ',');
-			factor = parse_input_real<T_real>(s);
+			T_real factor = factors[0];
 			branching_ratios[el_name][4] = factor;
 			branching_ratios[el_name][5] = factor;
 			branching_ratios[el_name][7] = factor;
@@ -177,15 +226,13 @@ public:
 			branching_ratios[el_name][9] = factor;
 
 			// 2
-			std::getline(f, s, ',');
-			factor = parse_input_real<T_real>(s);
+			factor = factors[1];
 			branching_ratios[el_name][2] = factor;
 			branching_ratios[el_name][6] = factor;
 			branching_ratios[el_name][11] = factor;
 			
 			//3
-			std::getline(f, s, ',');
-			factor = parse_input_real<T_real>(s);
+			factor = factors[2];
 			branching_ratios[el_name][0] = factor;
 			branching_ratios[el_name][1] = factor;
 			branching_ratios[el_name][3] = factor;

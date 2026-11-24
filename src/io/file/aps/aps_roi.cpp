@@ -49,6 +49,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "aps_roi.h"
 #include <fstream>
+#include <limits>
 
 namespace io
 {
@@ -100,11 +101,35 @@ bool load_v9_rois(std::string path, std::map<std::string, std::vector<int_point>
             fileStream.read((char*)&val, sizeof(Num));
             height = swapOrder(val);
 
-            myData.resize(width * height);
-            fileStream.read((char*)myData.data(), (width * height) * sizeof(unsigned int));
+            if (width == 0 || height == 0 ||
+                static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / static_cast<size_t>(height))
+            {
+                logE << "Invalid ROI dimensions " << width << " x " << height << " in " << path << "\n";
+                return false;
+            }
+
+            const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
+            if (pixel_count > static_cast<size_t>(std::numeric_limits<std::streamsize>::max()) / sizeof(unsigned int))
+            {
+                logE << "ROI data is too large in " << path << "\n";
+                return false;
+            }
+            const std::streamsize byte_count = static_cast<std::streamsize>(pixel_count * sizeof(unsigned int));
+            const std::streampos data_start = fileStream.tellg();
+            fileStream.seekg(0, std::ios::end);
+            const std::streampos file_end = fileStream.tellg();
+            if (data_start < 0 || file_end < data_start || file_end - data_start < byte_count)
+            {
+                logE << "Truncated ROI payload in " << path << "\n";
+                return false;
+            }
+            fileStream.seekg(data_start);
+
+            myData.resize(pixel_count);
+            fileStream.read((char*)myData.data(), byte_count);
             fileStream.close();
 
-            unsigned long i = 0;
+            size_t i = 0;
             for (unsigned int y = 0; y < height; y++)
             {
                 for (unsigned int x = 0; x < width; x++)

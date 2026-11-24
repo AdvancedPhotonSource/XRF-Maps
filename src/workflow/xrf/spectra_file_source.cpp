@@ -171,6 +171,12 @@ data_struct::Stream_Block_Ptr<T_real> Spectra_File_Source<T_real>::_alloc_stream
 template<typename T_real>
 void Spectra_File_Source<T_real>::cb_load_spectra_data(size_t row, size_t col, size_t height, size_t width, size_t detector_num, data_struct::Spectra<T_real>* spectra, [[maybe_unused]] void* user_data)
 {
+	if (spectra == nullptr)
+	{
+		logE << "File loader returned a null spectrum for row " << row
+			 << ", column " << col << ", detector " << detector_num << "\n";
+		return;
+	}
 
     if(this->_output_callback_func != nullptr)
     {
@@ -221,6 +227,11 @@ void Spectra_File_Source<T_real>::run()
         logE<<"Class was not constructed with Analysis job. Don't know what to run?\n";
         return;
     }
+	if (this->_output_callback_func == nullptr)
+	{
+		logE << "No output callback is configured; refusing to load dataset files\n";
+		return;
+	}
 
 	// if no memory limit is set, then query the system memory and make a stream block queue
 	long long total_mem = get_available_mem();
@@ -267,6 +278,18 @@ bool Spectra_File_Source<T_real>::_load_spectra_volume_with_callback(std::string
                                                                  const std::vector<size_t>& detector_num_arr,
 																 data_struct::IO_Callback_Func_Def<T_real> callback_fun)
 {
+	if (dataset_file.size() < 4)
+	{
+		logE << "Dataset filename is too short to contain a supported extension: "
+			 << dataset_file << "\n";
+		return false;
+	}
+	if (!callback_fun)
+	{
+		logE << "No spectra callback was provided for dataset " << dataset_file << "\n";
+		return false;
+	}
+
     //Dataset importer
     io::file::MDA_IO<T_real> mda_io;
     //data_struct::Detector detector;
@@ -349,6 +372,8 @@ bool Spectra_File_Source<T_real>::_load_spectra_volume_with_callback(std::string
         logE<<"load spectra "<<dataset_directory+"mda"+ DIR_END_CHAR +dataset_file<<"\n";
         delete _current_dataset_directory;
         delete _current_dataset_name;
+		_current_dataset_directory = nullptr;
+		_current_dataset_name = nullptr;
         return false;
     }
     else
@@ -360,7 +385,7 @@ bool Spectra_File_Source<T_real>::_load_spectra_volume_with_callback(std::string
             {
                 file_io.close();
                 std::string full_filename;
-                for(int i=0; i<row_size; i++)
+                for(size_t i = 0; i < row_size; i++)
                 {
                     full_filename = dataset_directory + "flyXRF"+ DIR_END_CHAR + tmp_dataset_file + file_middle + std::to_string(i) + ".nc";
                     //todo: add verbose option
@@ -381,7 +406,7 @@ bool Spectra_File_Source<T_real>::_load_spectra_volume_with_callback(std::string
             {
                 file_io.close();
                 std::string full_filename;
-                for(int i=0; i<row_size; i++)
+                for(size_t i = 0; i < row_size; i++)
                 {
                     std::string row_idx_str = std::to_string(i+1);
                     int num_prepended_zeros = 3 - static_cast<int>(row_idx_str.size()); // 3 chars for num of rows, prepened with zeros if less than 100

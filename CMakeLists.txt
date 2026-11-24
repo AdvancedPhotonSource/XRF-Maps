@@ -674,12 +674,20 @@ if(BUILD_TESTS)
         set_target_properties(test_hdf5_io PROPERTIES MACOSX_RPATH "$ORIGIN")
     ENDIF()
 
+    if(TARGET hdf5::hdf5-shared)
+        set(XRF_TEST_HDF5_TARGET hdf5::hdf5-shared)
+    elseif(TARGET hdf5::hdf5-static)
+        set(XRF_TEST_HDF5_TARGET hdf5::hdf5-static)
+    else()
+        message(FATAL_ERROR "No HDF5 library target is available for test_hdf5_io")
+    endif()
+
     target_link_libraries(test_hdf5_io
         PRIVATE
             GTest::gtest_main
             libxrf_io
             libxrf_fit
-            hdf5::hdf5-shared
+            ${XRF_TEST_HDF5_TARGET}
             ${CMAKE_THREAD_LIBS_INIT}
     )
 

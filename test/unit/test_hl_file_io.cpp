@@ -124,52 +124,46 @@ TEST(CbLoadSpectraDataHelper, MultipleAccumulationCalls_SumsCorrectly)
 
 TEST(GenerateFitRoutine, ROI_ReturnsROIFitRoutine)
 {
-    auto* r = io::file::generate_fit_routine<double>(Fitting_Routines::ROI, nullptr);
+    auto r = io::file::generate_fit_routine<double>(Fitting_Routines::ROI, nullptr);
     ASSERT_NE(r, nullptr);
-    EXPECT_NE(dynamic_cast<ROI_Fit_Routine<double>*>(r), nullptr);
-    delete r;
+    EXPECT_NE(dynamic_cast<ROI_Fit_Routine<double>*>(r.get()), nullptr);
 }
 
 TEST(GenerateFitRoutine, SVD_ReturnsSVDFitRoutine)
 {
-    auto* r = io::file::generate_fit_routine<double>(Fitting_Routines::SVD, nullptr);
+    auto r = io::file::generate_fit_routine<double>(Fitting_Routines::SVD, nullptr);
     ASSERT_NE(r, nullptr);
-    EXPECT_NE(dynamic_cast<SVD_Fit_Routine<double>*>(r), nullptr);
-    delete r;
+    EXPECT_NE(dynamic_cast<SVD_Fit_Routine<double>*>(r.get()), nullptr);
 }
 
 TEST(GenerateFitRoutine, NNLS_ReturnsNNLSFitRoutine)
 {
-    auto* r = io::file::generate_fit_routine<double>(Fitting_Routines::NNLS, nullptr);
+    auto r = io::file::generate_fit_routine<double>(Fitting_Routines::NNLS, nullptr);
     ASSERT_NE(r, nullptr);
-    EXPECT_NE(dynamic_cast<NNLS_Fit_Routine<double>*>(r), nullptr);
-    delete r;
+    EXPECT_NE(dynamic_cast<NNLS_Fit_Routine<double>*>(r.get()), nullptr);
 }
 
 TEST(GenerateFitRoutine, GaussTails_ReturnsParamOptimizedNotMatrix)
 {
-    auto* r = io::file::generate_fit_routine<double>(Fitting_Routines::GAUSS_TAILS, nullptr);
+    auto r = io::file::generate_fit_routine<double>(Fitting_Routines::GAUSS_TAILS, nullptr);
     ASSERT_NE(r, nullptr);
     // Must be Param_Optimized, but NOT the Matrix subclass
-    EXPECT_NE(dynamic_cast<Param_Optimized_Fit_Routine<double>*>(r), nullptr);
-    EXPECT_EQ(dynamic_cast<Matrix_Optimized_Fit_Routine<double>*>(r), nullptr);
-    delete r;
+    EXPECT_NE(dynamic_cast<Param_Optimized_Fit_Routine<double>*>(r.get()), nullptr);
+    EXPECT_EQ(dynamic_cast<Matrix_Optimized_Fit_Routine<double>*>(r.get()), nullptr);
 }
 
 TEST(GenerateFitRoutine, GaussMatrix_ReturnsMatrixOptimizedFitRoutine)
 {
-    auto* r = io::file::generate_fit_routine<double>(Fitting_Routines::GAUSS_MATRIX, nullptr);
+    auto r = io::file::generate_fit_routine<double>(Fitting_Routines::GAUSS_MATRIX, nullptr);
     ASSERT_NE(r, nullptr);
-    EXPECT_NE(dynamic_cast<Matrix_Optimized_Fit_Routine<double>*>(r), nullptr);
-    delete r;
+    EXPECT_NE(dynamic_cast<Matrix_Optimized_Fit_Routine<double>*>(r.get()), nullptr);
 }
 
 TEST(GenerateFitRoutine, FloatInstantiation_ROI_ReturnsNonNull)
 {
-    auto* r = io::file::generate_fit_routine<float>(Fitting_Routines::ROI, nullptr);
+    auto r = io::file::generate_fit_routine<float>(Fitting_Routines::ROI, nullptr);
     ASSERT_NE(r, nullptr);
-    EXPECT_NE(dynamic_cast<ROI_Fit_Routine<float>*>(r), nullptr);
-    delete r;
+    EXPECT_NE(dynamic_cast<ROI_Fit_Routine<float>*>(r.get()), nullptr);
 }
 
 // ============================================================
@@ -292,4 +286,53 @@ TEST_F(HlFileIoMcaTest, LoadAndIntegrate_SetsElapsedTimes)
 
     EXPECT_FLOAT_EQ(static_cast<float>(integrated.elapsed_realtime()), 1.5f);
     EXPECT_FLOAT_EQ(static_cast<float>(integrated.elapsed_livetime()), 1.2f);
+}
+
+// ============================================================
+// Params_Override branching records — malformed file input
+// ============================================================
+
+TEST(ParamsOverrideBranching, MalformedRecordsAreIgnoredWithoutPartialState)
+{
+    Params_Override<double> params;
+    params.branching_ratio_K = {
+        "BRANCHING_RATIO_ADJUSTMENT_K: Fe, 1., 2.",
+        "BRANCHING_RATIO_ADJUSTMENT_K: Cu, 1., not-a-number, 3., 4.",
+        "BRANCHING_RATIO_ADJUSTMENT_K: Zn, 1., 2., 3., 4., 5.",
+        "missing delimiters"
+    };
+
+    EXPECT_NO_THROW(params.parse_and_gen_branching_ratios());
+    EXPECT_TRUE(params.branching_ratios.empty());
+}
+
+TEST(ParamsOverrideBranching, ValidRecordsAreAppliedAtomically)
+{
+    Params_Override<double> params;
+    params.branching_ratio_K = {
+        "BRANCHING_RATIO_ADJUSTMENT_K: Fe, 1., 2., 3., 4."
+    };
+    params.branching_family_L = {
+        "BRANCHING_FAMILY_ADJUSTMENT_L: Pt_L, 0.5, 0.75, 1.25"
+    };
+
+    params.parse_and_gen_branching_ratios();
+
+    ASSERT_EQ(params.branching_ratios.at("Fe").size(), 4u);
+    EXPECT_DOUBLE_EQ(params.branching_ratios.at("Fe").at(2), 3.0);
+    ASSERT_EQ(params.branching_ratios.at("Pt_L").size(), 12u);
+    EXPECT_DOUBLE_EQ(params.branching_ratios.at("Pt_L").at(4), 0.5);
+    EXPECT_DOUBLE_EQ(params.branching_ratios.at("Pt_L").at(2), 0.75);
+    EXPECT_DOUBLE_EQ(params.branching_ratios.at("Pt_L").at(0), 1.25);
+}
+
+TEST(ParamsOverrideBranching, NonFiniteValuesAreRejected)
+{
+    Params_Override<double> params;
+    params.branching_ratio_K = {
+        "BRANCHING_RATIO_ADJUSTMENT_K: Fe, 1., 2., nan, 4."
+    };
+
+    EXPECT_NO_THROW(params.parse_and_gen_branching_ratios());
+    EXPECT_TRUE(params.branching_ratios.empty());
 }

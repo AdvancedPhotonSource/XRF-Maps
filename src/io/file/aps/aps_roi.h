@@ -96,7 +96,12 @@ DLL_EXPORT bool load_v10_rois(std::string path, std::map<std::string, std::vecto
     if (completeJsonData.isMember(STR_MAPS_ROIS.c_str()))
     {
         const Json::Value json_rois = completeJsonData[STR_MAPS_ROIS.c_str()];
-        for (int i = 0; i < (int)json_rois.size(); ++i)
+        if (!json_rois.isArray())
+        {
+            logE << "ROI entry is not an array in " << path << "\n";
+            return false;
+        }
+        for (Json::ArrayIndex i = 0; i < json_rois.size(); ++i)
         {
             const Json::Value json_map_roi = json_rois[i];
             
@@ -109,17 +114,32 @@ DLL_EXPORT bool load_v10_rois(std::string path, std::map<std::string, std::vecto
             logI << "Loading roi name :" << roi_name << " from file " << path << "\n";
             // load pixel locations
             const Json::Value json_pixel_locs = json_map_roi[STR_MAP_ROI_PIXEL_LOC.c_str()];
-            for (int index = 0; index < (int)json_pixel_locs.size(); ++index)
+            if (!json_pixel_locs.isNull() && !json_pixel_locs.isArray())
+            {
+                logW << "Invalid pixel-location array for ROI " << roi_name << " in " << path << "\n";
+                continue;
+            }
+            for (Json::ArrayIndex index = 0; index < json_pixel_locs.size(); ++index)
             {
                 const Json::Value json_ppair = json_pixel_locs[index];
-
-                rois[roi_name].push_back({ json_ppair[0].asInt() ,json_ppair[1].asInt() });
+                if (!json_ppair.isArray() || json_ppair.size() != 2 ||
+                    !json_ppair[0].isIntegral() || !json_ppair[1].isIntegral())
+                {
+                    logW << "Skipping malformed pixel location for ROI " << roi_name << " in " << path << "\n";
+                    continue;
+                }
+                rois[roi_name].push_back({ json_ppair[0].asInt(), json_ppair[1].asInt() });
             }
             // load integrated spectras
             if (json_map_roi.isMember(STR_MAP_ROI_INT_SPEC.c_str()))
             {
                 const Json::Value json_int_specs = json_map_roi[STR_MAP_ROI_INT_SPEC.c_str()];
-                for (int j = 0; j < (int)json_int_specs.size(); ++j)
+                if (!json_int_specs.isArray())
+                {
+                    logW << "Invalid integrated-spectra array for ROI " << roi_name << " in " << path << "\n";
+                    continue;
+                }
+                for (Json::ArrayIndex j = 0; j < json_int_specs.size(); ++j)
                 {
                     const Json::Value json_spectra = json_int_specs[j];
                     if (json_spectra.isMember(STR_MAP_ROI_INT_SPEC_FILENAME.c_str())
@@ -131,13 +151,18 @@ DLL_EXPORT bool load_v10_rois(std::string path, std::map<std::string, std::vecto
                     {
                         std::string filename = json_spectra[STR_MAP_ROI_INT_SPEC_FILENAME.c_str()].asString() + roi_name;
                         const Json::Value json_spectra_values = json_spectra[STR_SPECTRA.c_str()];
+                        if (!json_spectra_values.isArray())
+                        {
+                            logW << "Invalid spectrum array for ROI " << roi_name << " in " << path << "\n";
+                            continue;
+                        }
                         int_specs[filename].resize(json_spectra_values.size());
                         int_specs[filename].elapsed_livetime(json_spectra[STR_ELT.c_str()].asDouble());
                         int_specs[filename].elapsed_realtime(json_spectra[STR_ERT.c_str()].asDouble());
                         int_specs[filename].input_counts(json_spectra[STR_ICR.c_str()].asDouble());
                         int_specs[filename].output_counts(json_spectra[STR_OCR.c_str()].asDouble());
 
-                        for (int k = 0; k < (int)json_spectra_values.size(); ++k)
+                        for (Json::ArrayIndex k = 0; k < json_spectra_values.size(); ++k)
                         {
                             int_specs[filename](k) = json_spectra_values[k].asDouble();
                         }

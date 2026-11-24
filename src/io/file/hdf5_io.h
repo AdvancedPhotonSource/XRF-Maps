@@ -4384,6 +4384,12 @@ public:
         std::lock_guard<std::mutex> lock(_mutex);
         hid_t    file_id = -1;
 
+        if (spectra == nullptr)
+        {
+            logE << "Null spectra output passed while loading " << path << "\n";
+            return false;
+        }
+
         file_id = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
         if (file_id < 0)
         {
@@ -8072,8 +8078,19 @@ public:
         hid_t xy_type = H5Dget_type(xpos_id);
         _global_close_map.push({ xy_type, H5O_DATATYPE });
         det_rank = H5Sget_simple_extent_ndims(xpos_dataspace_id);
+        if (xpos_dataspace_id < 0 || ypos_dataspace_id < 0 || xy_type < 0 || det_rank != 2)
+        {
+            logE << "X/Y position datasets must be valid rank-2 arrays in " << path << "\n";
+            _close_h5_objects(_global_close_map);
+            return false;
+        }
         det_dims_in.resize(det_rank);
-        H5Sget_simple_extent_dims(xpos_dataspace_id, &det_dims_in[0], NULL);
+        if (H5Sget_simple_extent_dims(xpos_dataspace_id, det_dims_in.data(), nullptr) < 0 ||
+            det_dims_in[0] == 0 || det_dims_in[1] == 0)
+        {
+            _close_h5_objects(_global_close_map);
+            return false;
+        }
 
         if (false == _open_h5_dataset(STR_X_AXIS, xy_type, scan_grp_id, 1, &det_dims_in[1], &det_dims_in[1], dataset_id, dataspace_id))
         {
@@ -8082,6 +8099,11 @@ public:
         }
         x_count[1] = det_dims_in[1];
         f_data = malloc(sizeof(float) * det_dims_in[1]);
+        if (f_data == nullptr)
+        {
+            _close_h5_objects(_global_close_map);
+            return false;
+        }
         H5Sselect_hyperslab(xpos_dataspace_id, H5S_SELECT_SET, x_offset, NULL, x_count, NULL);
         status = H5Dread(xpos_id, xy_type, dataspace_id, xpos_dataspace_id, H5P_DEFAULT, f_data);
         status = H5Dwrite(dataset_id, xy_type, H5S_ALL, dataspace_id, H5P_DEFAULT, f_data);
@@ -8094,6 +8116,11 @@ public:
         }
         y_count[1] = det_dims_in[0];
         f_data = malloc(sizeof(float) * det_dims_in[0]);
+        if (f_data == nullptr)
+        {
+            _close_h5_objects(_global_close_map);
+            return false;
+        }
         H5Sselect_hyperslab(ypos_dataspace_id, H5S_SELECT_SET, y_offset, NULL, y_count, NULL);
         status = H5Dread(ypos_id, xy_type, dataspace_id, ypos_dataspace_id, H5P_DEFAULT, f_data);
         status = H5Dwrite(dataset_id, xy_type, H5S_ALL, dataspace_id, H5P_DEFAULT, f_data);
@@ -8365,8 +8392,19 @@ public:
         hid_t xy_type = H5Dget_type(xypos_id);
         _global_close_map.push({ xy_type, H5O_DATATYPE });
         det_rank = H5Sget_simple_extent_ndims(xypos_dataspace_id);
+        if (xypos_dataspace_id < 0 || xy_type < 0 || det_rank != 3)
+        {
+            logE << "positions/pos must be a valid rank-3 array in " << path << "\n";
+            _close_h5_objects(_global_close_map);
+            return false;
+        }
         det_dims_in.resize(det_rank);
-        H5Sget_simple_extent_dims(xypos_dataspace_id, &det_dims_in[0], NULL);
+        if (H5Sget_simple_extent_dims(xypos_dataspace_id, det_dims_in.data(), nullptr) < 0 ||
+            det_dims_in[0] == 0 || det_dims_in[1] == 0 || det_dims_in[2] < 2)
+        {
+            _close_h5_objects(_global_close_map);
+            return false;
+        }
 
         if (false == _open_h5_dataset(STR_X_AXIS, xy_type, scan_grp_id, 1, &det_dims_in[1], &det_dims_in[1], x_dataset_id, x_dataspace_id))
         {
@@ -8649,8 +8687,19 @@ public:
         hid_t xy_type = H5Dget_type(xypos_id);
         _global_close_map.push({ xy_type, H5O_DATATYPE });
         det_rank = H5Sget_simple_extent_ndims(xypos_dataspace_id);
+        if (xypos_dataspace_id < 0 || xy_type < 0 || det_rank != 3)
+        {
+            logE << "positions/pos must be a valid rank-3 array in " << path << "\n";
+            _close_h5_objects(_global_close_map);
+            return false;
+        }
         det_dims_in.resize(det_rank);
-        H5Sget_simple_extent_dims(xypos_dataspace_id, &det_dims_in[0], NULL);
+        if (H5Sget_simple_extent_dims(xypos_dataspace_id, det_dims_in.data(), nullptr) < 0 ||
+            det_dims_in[0] < 2 || det_dims_in[1] == 0 || det_dims_in[2] == 0)
+        {
+            _close_h5_objects(_global_close_map);
+            return false;
+        }
 
         if (false == _open_h5_dataset(STR_X_AXIS, xy_type, scan_grp_id, 1, &det_dims_in[2], &det_dims_in[2], x_dataset_id, x_dataspace_id))
         {
@@ -9025,9 +9074,17 @@ public:
         if (back_arr_id < 0)
         {
             hid_t ocpypl_id = H5Pcreate(H5P_OBJECT_COPY);
+            if (ocpypl_id < 0)
+            {
+                H5Dclose(mca_arr_id);
+                H5Fclose(file_id);
+                return false;
+            }
             hid_t status = H5Ocopy(file_id, "/MAPS/mca_arr", file_id, "/MAPS/mca_background", ocpypl_id, H5P_DEFAULT);
+            H5Pclose(ocpypl_id);
             if (status < 0)
             {
+                H5Dclose(mca_arr_id);
                 H5Fclose(file_id);
                 logW << "Could not copy /MAPS/mca_arr to /MAPS/mca_background\n";
                 return false;
@@ -9035,6 +9092,7 @@ public:
             back_arr_id = H5Dopen(file_id, "/MAPS/mca_background", H5P_DEFAULT);
             if (back_arr_id < 0)
             {
+                H5Dclose(mca_arr_id);
                 H5Fclose(file_id);
                 logW << "Could not open mca_background after copy /MAPS/mca_arr to /MAPS/mca_background\n";
                 return false;
@@ -9042,19 +9100,39 @@ public:
         }
 
         hid_t mca_arr_space = H5Dget_space(mca_arr_id);
+        if (mca_arr_space < 0 || H5Sget_simple_extent_ndims(mca_arr_space) != 3)
+        {
+            if (mca_arr_space >= 0) H5Sclose(mca_arr_space);
+            H5Dclose(mca_arr_id);
+            H5Dclose(back_arr_id);
+            H5Fclose(file_id);
+            logW << "mca_arr must be a rank-3 dataset\n";
+            return false;
+        }
 
         hsize_t dims_in[3];
         hsize_t offset[3] = { 0,0,0 };
         hsize_t count[3] = { 0,1,1 };
         int status_n = H5Sget_simple_extent_dims(mca_arr_space, &dims_in[0], NULL);
-        if (status_n < 0)
+        if (status_n < 0 || dims_in[0] == 0 || dims_in[1] == 0 || dims_in[2] == 0)
         {
+            H5Sclose(mca_arr_space);
+            H5Dclose(mca_arr_id);
+            H5Dclose(back_arr_id);
             H5Fclose(file_id);
             logW << "Can't get dims\n";
             return false;
         }
         count[0] = dims_in[0];
         hid_t memoryspace_id = H5Screate_simple(1, dims_in, nullptr);
+        if (memoryspace_id < 0)
+        {
+            H5Sclose(mca_arr_space);
+            H5Dclose(mca_arr_id);
+            H5Dclose(back_arr_id);
+            H5Fclose(file_id);
+            return false;
+        }
         
         data_struct::ArrayTr<T_real>   buffer(count[0]);
         fitting::models::Range energy_range = data_struct::get_energy_range(dims_in[0], &(params.fit_params));
@@ -9083,6 +9161,8 @@ public:
         }
         H5Dclose(mca_arr_id);
         H5Dclose(back_arr_id);
+        H5Sclose(memoryspace_id);
+        H5Sclose(mca_arr_space);
         H5Fclose(file_id);
 
         return true;
@@ -9469,6 +9549,11 @@ private:
 	bool _load_integrated_spectra_analyzed_h5(hid_t file_id, data_struct::Spectra<T_real>* spectra)
     {
 
+        if (file_id < 0 || spectra == nullptr)
+        {
+            return false;
+        }
+
         hid_t    dset_id, dataspace_id, spec_grp_id, memoryspace_id, memoryspace_meta_id, dset_incnt_id, dset_outcnt_id, dset_rt_id, dset_lt_id;
         hid_t    dataspace_lt_id, dataspace_rt_id, dataspace_inct_id, dataspace_outct_id;
         herr_t   error;
@@ -9527,6 +9612,12 @@ private:
             logE << "getting dataset dims for /MAPS/Spectra/mca_arr" << "\n";
             return false;
         }
+        if (dims_in[0] == 0)
+        {
+            _close_h5_objects(close_map);
+            logE << "Integrated spectra dataset is empty\n";
+            return false;
+        }
 
         for (int i = 0; i < rank; i++)
         {
@@ -9554,7 +9645,7 @@ private:
 
         H5Sselect_hyperslab(dataspace_id, H5S_SELECT_SET, offset, nullptr, count, nullptr);
 
-        error = _read_h5d<T_real>(dset_id, memoryspace_id, dataspace_id, H5P_DEFAULT, (void*)&(*spectra)[0]);
+        error = _read_h5d<T_real>(dset_id, memoryspace_id, dataspace_id, H5P_DEFAULT, spectra->data());
         if (error != 0)
         {
             logW << "Counld not read integrated spectra \n";

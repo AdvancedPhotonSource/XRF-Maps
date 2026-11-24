@@ -94,23 +94,33 @@ namespace csv
     DLL_EXPORT bool load_raw_spectra(std::string filename, std::unordered_map<std::string, ArrayTr<T_real>> &data)
     {
         std::ifstream file_stream(filename);
+        if (!file_stream.is_open())
+        {
+            logE << "Could not open file " << filename << "\n";
+            return false;
+        }
         try
         {
             std::string tmp_line;
-            int num_lines;
+            size_t num_lines = 0;
             // First get number of lines in file so we know spectra size
-            for (num_lines = 0; std::getline(file_stream, tmp_line); num_lines++)
+            while (std::getline(file_stream, tmp_line))
             {
-
+                ++num_lines;
+            }
+            if (file_stream.bad() || num_lines == 0)
+            {
+                logE << "Empty or unreadable spectra CSV " << filename << "\n";
+                return false;
             }
             // rewind file and start reading data
             file_stream.clear();
             file_stream.seekg(0);
 
             // subtract 1 from num lines for header
-            num_lines--;
+            --num_lines;
             bool first_line = true;
-            int line_num = 0;
+            size_t line_num = 0;
             std::vector<std::string> names;
             for (std::string line; std::getline(file_stream, line); )
             {
@@ -119,6 +129,11 @@ namespace csv
                 {
                     for (std::string value; std::getline(strstream, value, ','); )
                     {
+                        if (value.empty())
+                        {
+                            logE << "Empty column name in " << filename << "\n";
+                            return false;
+                        }
                         names.push_back(value);
                         data[value] = ArrayTr<T_real>();
                         data[value].resize(num_lines);
@@ -128,11 +143,21 @@ namespace csv
                 }
                 else
                 {
-                    int idx = 0;
+                    size_t idx = 0;
                     for (std::string value; std::getline(strstream, value, ','); )
                     {
+                        if (idx >= names.size() || line_num >= num_lines)
+                        {
+                            logE << "Inconsistent column count in " << filename << "\n";
+                            return false;
+                        }
                         data[names[idx]](line_num) = parse_input_real<T_real>(value);
                         idx++;
+                    }
+                    if (idx != names.size())
+                    {
+                        logE << "Inconsistent column count in " << filename << "\n";
+                        return false;
                     }
                     line_num++;
                 }
@@ -164,7 +189,7 @@ namespace csv
                                             std::string quantifier_scaler_name,
                                             Quantification_Scaler_Struct<T_real>* quants_map)
     {
-        if (standards == nullptr || quants_map == nullptr || detector == nullptr)
+        if (standards == nullptr || quants_map == nullptr || detector == nullptr || detector->detector_element == nullptr)
         {
             logW << "standards or quants_map or detector are null. Cannot save csv " << path << ". \n";
             return false;
@@ -244,13 +269,21 @@ namespace csv
             file_stream << "\n\n";
 
             file_stream << "Element,Z,K Shell,L Shell,M Shell\n";
-            for (int i = 0; i < quants_map->curve_quant_map[data_struct::Electron_Shell::K_SHELL].size(); i++)
+            const auto& k_curve = quants_map->curve_quant_map[data_struct::Electron_Shell::K_SHELL];
+            const auto& l_curve = quants_map->curve_quant_map[data_struct::Electron_Shell::L_SHELL];
+            const auto& m_curve = quants_map->curve_quant_map[data_struct::Electron_Shell::M_SHELL];
+            if (l_curve.size() < k_curve.size() || m_curve.size() < k_curve.size())
             {
-                file_stream << quants_map->curve_quant_map[data_struct::Electron_Shell::K_SHELL][i].name << ","
+                logE << "Calibration curve shell sizes do not match for " << path << "\n";
+                return false;
+            }
+            for (size_t i = 0; i < k_curve.size(); i++)
+            {
+                file_stream << k_curve[i].name << ","
                     << i + 1 << ","
-                    << quants_map->curve_quant_map[data_struct::Electron_Shell::K_SHELL][i].calib_curve_val << ","
-                    << quants_map->curve_quant_map[data_struct::Electron_Shell::L_SHELL][i].calib_curve_val << ","
-                    << quants_map->curve_quant_map[data_struct::Electron_Shell::M_SHELL][i].calib_curve_val << "\n";
+                    << k_curve[i].calib_curve_val << ","
+                    << l_curve[i].calib_curve_val << ","
+                    << m_curve[i].calib_curve_val << "\n";
             }
             file_stream << "\n\n";
 
@@ -366,7 +399,7 @@ namespace csv
 
         const std::vector<std::string> l_list = { "chisquare", "chisqred", "gen_pars_at_bndry", "ele_pars_at_bndry", "free_pars" };
 
-        if (detector == nullptr)
+        if (detector == nullptr || detector->detector_element == nullptr)
         {
             logW << "standards or quants_map or detector are null. Cannot save csv " << path << ". \n";
             return false;
@@ -712,6 +745,12 @@ namespace csv
         {
             return false;
         }
+        const Eigen::Index output_size = energy->size();
+        if (spectra->size() != output_size || spectra_model->size() != output_size || background->size() != output_size)
+        {
+            logE << "Cannot save differently sized spectra arrays to " << fullpath << "\n";
+            return false;
+        }
 
         data_struct::ArrayTr<T_real> temp_zero(energy->size());
         temp_zero.setZero(energy->size());
@@ -772,17 +811,34 @@ namespace csv
             }
         }
 
+        const data_struct::ArrayTr<T_real>* labeled_arrays[] = {
+            k_alpha, k_beta, l_line, m_line, step, tail, elastic, compton, pileup, escape
+        };
+        for (const auto* labeled_array : labeled_arrays)
+        {
+            if (labeled_array == nullptr || labeled_array->size() != output_size)
+            {
+                logE << "Cannot save differently sized labeled spectra to " << fullpath << "\n";
+                return false;
+            }
+        }
+
         std::ofstream file_stream(fullpath);
         if (file_stream.is_open())
         {
             file_stream << "Energy,Spectrum,Fitted,Background,K alpha, K beta, L Lines, M Lines, step, tail, elastic, compton, pileip, escape" << "\n";
 
-            for (int i = 0; i < energy->size(); i++)
+            for (Eigen::Index i = 0; i < output_size; i++)
             {
                 file_stream << (*energy)(i) << "," << (*spectra)(i) << "," << (*spectra_model)(i) << "," << (*background)(i) << "," << (*k_alpha)(i) << "," << (*k_beta)(i) << "," << (*l_line)(i) << "," << (*m_line)(i) << "," << (*step)(i) << "," << (*tail)(i) << "," << (*elastic)(i) << "," << (*compton)(i) << "," << (*pileup)(i) << "," << (*escape)(i) << "\n";
             }
 
             file_stream.close();
+            if (file_stream.fail())
+            {
+                logE << "Failed while writing " << fullpath << "\n";
+                return false;
+            }
         }
         else
         {
@@ -807,6 +863,11 @@ namespace csv
         data_struct::Element_Info_Map<T_real>* element_map = data_struct::Element_Info_Map<T_real>::inst();
 
         std::ifstream file_stream(filename);
+        if (!file_stream.is_open())
+        {
+            logE << "Could not open element information file " << filename << "\n";
+            return false;
+        }
         try
         {
             std::string value;
@@ -815,7 +876,7 @@ namespace csv
                 std::stringstream strstream(line);
                 std::getline(strstream, value, ',');
                 //if( std::stoi(value) > 0)
-                if (value[0] >= 48 && value[0] <= 57) // 0 - 9
+                if (!value.empty() && value[0] >= 48 && value[0] <= 57) // 0 - 9
                 {
 
                     //logD<< "value = "<< value<<"\n";

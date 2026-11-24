@@ -53,7 +53,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <string>
 
 #include <chrono>
+#include <cmath>
 #include <ctime>
+#include <limits>
 #include <thread>
 
 namespace io
@@ -154,6 +156,19 @@ size_t NetCDF_IO<T_real>::_load_spectra(E_load_type ltype,
 {
     std::lock_guard<std::mutex> lock(_mutex);
 
+    if ((ltype == E_load_type::LINE && spec_line == nullptr) ||
+        (ltype == E_load_type::INTEGRATED && spectra == nullptr) ||
+        (ltype == E_load_type::CALLBACKF && callback_fun == nullptr))
+    {
+        logE << "Invalid output passed while loading " << path << "\n";
+        return 0;
+    }
+    if (detector >= MAX_NUM_SUPPORTED_DETECOTRS_PER_COL * 2)
+    {
+        logE << "Unsupported detector " << detector << " while loading " << path << "\n";
+        return 0;
+    }
+
     size_t header_size = 256;
     NetCDF_File nc_file;
     int varid = 0, retval = 0;
@@ -196,6 +211,11 @@ size_t NetCDF_IO<T_real>::_load_spectra(E_load_type ltype,
         logE<< path << " :: " << nc_strerror(retval)<<"\n";
         return 0;
     }
+    if (rh_ndims != 3)
+    {
+        logE << path << " :: array_data must have exactly 3 dimensions, found " << rh_ndims << "\n";
+        return 0;
+    }
 
     for (int i=0; i <  rh_ndims; i++)
     {
@@ -204,6 +224,11 @@ size_t NetCDF_IO<T_real>::_load_spectra(E_load_type ltype,
             logE<< path << " :: " << nc_strerror(retval)<<"\n";
             return 0;
         }
+    }
+    if (dim2size[0] == 0 || dim2size[1] == 0 || dim2size[2] < count[2])
+    {
+        logE << path << " :: array_data dimensions are too small\n";
+        return 0;
     }
 
     if (detector > 3)
@@ -273,12 +298,37 @@ size_t NetCDF_IO<T_real>::_load_spectra(E_load_type ltype,
             return (size_t)-1;
         }
 
-        header_size = _data_in[0][0][2];
-        cols_before_inc = _data_in[0][0][8];  //sum all across the first dim looking at value 8
-        spectra_size = _data_in[0][0][20];
+        const T_real raw_header_size = _data_in[0][0][2];
+        const T_real raw_cols_before_inc = _data_in[0][0][8];
+        const T_real raw_spectra_size = _data_in[0][0][20];
+        if (!std::isfinite(raw_header_size) || !std::isfinite(raw_cols_before_inc) ||
+            !std::isfinite(raw_spectra_size) || raw_header_size < 64 ||
+            raw_cols_before_inc < 0 || raw_spectra_size <= 0 ||
+            raw_header_size > static_cast<T_real>(count[2]) ||
+            raw_cols_before_inc > static_cast<T_real>(count[2]) ||
+            raw_spectra_size > static_cast<T_real>(count[2]))
+        {
+            logE << "Invalid NetCDF record sizes in " << path << "\n";
+            return col_idx;
+        }
+        header_size = static_cast<size_t>(raw_header_size);
+        cols_before_inc = static_cast<size_t>(raw_cols_before_inc);
+        spectra_size = static_cast<size_t>(raw_spectra_size);
+
+        if ((ltype == E_load_type::INTEGRATED && static_cast<size_t>(spectra->size()) < spectra_size) ||
+            spectra_size > (count[2] - header_size) / MAX_NUM_SUPPORTED_DETECOTRS_PER_COL)
+        {
+            logE << "NetCDF spectrum size exceeds allocated storage in " << path << "\n";
+            return col_idx;
+        }
 
         //size_t inc_size = ((header_size + (spectra_size * idx_detector)) + (spectra_size * (MAX_NUM_SUPPORTED_DETECOTRS_PER_COL - idx_detector)) );
         size_t inc_size = header_size + (spectra_size * MAX_NUM_SUPPORTED_DETECOTRS_PER_COL);
+        if (inc_size == 0 || cols_before_inc > (count[2] - header_size) / inc_size)
+        {
+            logE << "NetCDF column count exceeds the input buffer in " << path << "\n";
+            return col_idx;
+        }
         for(size_t m1 = 0; m1 < cols_before_inc; m1++)
         {
             if(ltype == E_load_type::LINE)
@@ -289,10 +339,11 @@ size_t NetCDF_IO<T_real>::_load_spectra(E_load_type ltype,
                 }
             }
             size_t l = header_size +  (m1 * inc_size);
-            size_t max_read_in = l + header_size + (spectra_size * idx_detector);
-            if(max_read_in >= DATA_IN_MAX)
+            const size_t spectrum_start = l + header_size + (spectra_size * idx_detector);
+            const size_t spectrum_end = spectrum_start + spectra_size;
+            if(spectrum_end > count[2])
             {
-                logW<<"Data in index max_read_in = "<<max_read_in<<" is greater than or equal to DATA_IN_MAX = "<<DATA_IN_MAX<<"\n";
+                logW << "NetCDF record exceeds loaded data in " << path << "\n";
                 return col_idx;
             }
             if (ltype == E_load_type::LINE)
@@ -468,7 +519,7 @@ size_t NetCDF_IO<T_real>::_load_spectra(E_load_type ltype,
                 callback_spectra->output_counts(output_counts);
             }
 
-            l += header_size + (spectra_size * idx_detector);
+            l = spectrum_start;
             if (ltype == E_load_type::LINE)
             {
                 // recalculate elapsed lifetime
@@ -547,7 +598,7 @@ bool NetCDF_IO<T_real>::load_spectra_line_with_callback(const std::string& path,
     bool val = true;
     for (auto &detector : detector_num_arr)
     {
-        size_t loaded_cols =  _load_spectra(E_load_type::CALLBACKF, path, detector, nullptr, max_cols, nullptr, row, max_rows, &callback_fun, nullptr);
+        size_t loaded_cols =  _load_spectra(E_load_type::CALLBACKF, path, detector, nullptr, max_cols, nullptr, row, max_rows, &callback_fun, user_data);
         if (loaded_cols == 0)
         {
             val = false;
@@ -584,6 +635,11 @@ size_t NetCDF_IO<T_real>::load_scalers_line(const std::string& path, std::string
     // check if we have allocated enough memory for this row
     if(scan_info->scaler_maps.size() > 0)
     {
+        if (scan_info->scaler_maps.begin()->second == nullptr)
+        {
+            logW << "Scaler map is null. Can not load data.\n";
+            return 0;
+        }
         if(scan_info->scaler_maps.begin()->second->values.rows() <= row)
         {
             logW<<"Trying to load row "<<row<<" but master file says max num of rows = "<<scan_info->scaler_maps.begin()->second->values.rows()<<". Skipping this data\n";
@@ -613,6 +669,11 @@ size_t NetCDF_IO<T_real>::load_scalers_line(const std::string& path, std::string
         logE<< path << " :: " << nc_strerror(retval)<<"\n";
         return 0;
     }
+    if (rh_ndims != 3)
+    {
+        logE << path << " :: array_data must have exactly 3 dimensions, found " << rh_ndims << "\n";
+        return 0;
+    }
 
     for (int i=0; i <  rh_ndims; i++)
     {
@@ -621,6 +682,13 @@ size_t NetCDF_IO<T_real>::load_scalers_line(const std::string& path, std::string
             logE<< path << " :: " << nc_strerror(retval)<<"\n";
             return 0;
         }
+    }
+
+    if (dim2size[0] == 0 || dim2size[1] == 0 || dim2size[2] == 0 ||
+        dim2size[0] > static_cast<size_t>(std::numeric_limits<std::streamsize>::max() / sizeof(T_real)))
+    {
+        logE << path << " :: Invalid scaler dimensions\n";
+        return 0;
     }
 
 
@@ -642,8 +710,19 @@ size_t NetCDF_IO<T_real>::load_scalers_line(const std::string& path, std::string
         std::string search_name = tag+std::to_string(i);
         for(auto& sitr : scan_info->scaler_maps)
         {
+            if (sitr.second == nullptr)
+            {
+                logW << "Skipping null scaler map while loading " << path << "\n";
+                continue;
+            }
             if(sitr.second->unit == search_name)
             {
+                if (row >= static_cast<size_t>(sitr.second->values.rows()) ||
+                    dim2size[0] > static_cast<size_t>(sitr.second->values.cols()))
+                {
+                    logE << "Scaler output storage is too small for " << path << "\n";
+                    return 0;
+                }
                 T_real multiplier = (T_real)1.0;
                 if(params_override != nullptr)
                 {

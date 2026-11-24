@@ -48,12 +48,105 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "mda_io.h"
 
+#include <climits>
+
 
 
 namespace io
 {
 namespace file
 {
+
+namespace
+{
+
+bool has_acquired_scan_tree(const mda_file* file)
+{
+    if (file == nullptr || file->header == nullptr || file->scan == nullptr ||
+        file->header->dimensions == nullptr || file->header->data_rank < 2 ||
+        file->scan->last_point <= 0 || file->scan->sub_scans == nullptr)
+    {
+        return false;
+    }
+
+    for (int32_t i = 0; i < file->scan->last_point; ++i)
+    {
+        const mda_scan* row = file->scan->sub_scans[i];
+        if (row == nullptr)
+        {
+            return false;
+        }
+        if (file->header->data_rank >= 3)
+        {
+            if (row->last_point <= 0 || row->sub_scans == nullptr)
+            {
+                return false;
+            }
+            for (int32_t j = 0; j < row->last_point; ++j)
+            {
+                if (row->sub_scans[j] == nullptr)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool scan_has_detector_samples(const mda_scan* scan, size_t detector, size_t samples)
+{
+    return scan != nullptr && scan->number_detectors > 0 &&
+           detector < static_cast<size_t>(scan->number_detectors) &&
+           scan->detectors_data != nullptr && scan->detectors_data[detector] != nullptr &&
+           samples <= static_cast<size_t>(scan->requested_points);
+}
+
+bool grid_has_detector_samples(const mda_file* file, bool single_row,
+                               size_t rows, size_t cols, size_t detector,
+                               size_t samples)
+{
+    if (!has_acquired_scan_tree(file) ||
+        rows > static_cast<size_t>(file->scan->requested_points))
+    {
+        return false;
+    }
+    if (single_row)
+    {
+        if (cols > static_cast<size_t>(file->scan->requested_points))
+        {
+            return false;
+        }
+        for (size_t j = 0; j < cols; ++j)
+        {
+            if (!scan_has_detector_samples(file->scan->sub_scans[j], detector, samples))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    for (size_t i = 0; i < rows; ++i)
+    {
+        const mda_scan* row = file->scan->sub_scans[i];
+        if (row == nullptr || row->sub_scans == nullptr ||
+            cols > static_cast<size_t>(row->requested_points))
+        {
+            return false;
+        }
+        for (size_t j = 0; j < cols; ++j)
+        {
+            if (!scan_has_detector_samples(row->sub_scans[j], detector, samples))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
 
 
 #ifdef _WIN32
@@ -96,8 +189,11 @@ FILE* fmemopen(void* buf, size_t size, const char* mode)
 
     // Pre-populate buffer if data is supplied
     if (buf && size > 0) {
-        fwrite(buf, 1, size, fp);
-        rewind(fp);
+        if (fwrite(buf, 1, size, fp) != size || fflush(fp) != 0 ||
+            fseek(fp, 0, SEEK_SET) != 0) {
+            fclose(fp);
+            return NULL;
+        }
     }
 
     return fp;
@@ -136,12 +232,19 @@ mda_file* MDA_IO<T_real>::_check_and_fix_bad_header(std::FILE* disk_file)
     }
 
     //  Determine file size
-    fseek(disk_file, 0, SEEK_END);
+    if (fseek(disk_file, 0, SEEK_END) != 0)
+    {
+        return nullptr;
+    }
     long file_size = ftell(disk_file);
-    fseek(disk_file, 0, SEEK_SET);
+    if (file_size <= 0 || fseek(disk_file, 0, SEEK_SET) != 0)
+    {
+        return nullptr;
+    }
 
     //  Allocate memory buffer
-    char *buffer = (char*)malloc(file_size);
+    const size_t buffer_size = static_cast<size_t>(file_size);
+    char *buffer = static_cast<char*>(malloc(buffer_size));
     if (buffer == NULL) 
     {
         perror("Memory allocation failed");
@@ -149,11 +252,13 @@ mda_file* MDA_IO<T_real>::_check_and_fix_bad_header(std::FILE* disk_file)
     }
 
     //  Read the file content into the memory buffer
-    size_t bytes_read = fread(buffer, 1, file_size, disk_file);
+    size_t bytes_read = fread(buffer, 1, buffer_size, disk_file);
 
-    if (bytes_read < file_size) 
+    if (bytes_read != buffer_size)
     {
         fprintf(stderr, "Warning: Only read %zu of %ld bytes\n", bytes_read, file_size);
+        free(buffer);
+        return nullptr;
     }
 
     // Make sure we read in enough header to fix
@@ -173,7 +278,7 @@ mda_file* MDA_IO<T_real>::_check_and_fix_bad_header(std::FILE* disk_file)
         buffer[15] = buffer[35];
     }
 
-    FILE *mem_file = fmemopen(buffer, file_size, "r");
+    FILE *mem_file = fmemopen(buffer, bytes_read, "rb");
     if (mem_file == NULL) 
     {
         perror("fmemopen failed");
@@ -216,9 +321,16 @@ bool MDA_IO<T_real>::load_scalers(std::string path)
         return false;
     }
 
-    if (_mda_file->header->data_rank == 1)
+    if (_mda_file->header->data_rank < 2 || _mda_file->header->data_rank > 3)
     {
-        logE << "Cannot load mda file data rank == 1" << "\n";
+        logE << "Unsupported MDA data rank " << _mda_file->header->data_rank << "\n";
+        unload();
+        return false;
+    }
+    if (!has_acquired_scan_tree(_mda_file))
+    {
+        logE << "MDA file has no complete acquired scan tree\n";
+        unload();
         return false;
     }
 
@@ -278,9 +390,16 @@ bool MDA_IO<T_real>::load_quantification_scalers(std::string path, data_struct::
             return false;
         }
 
-        if (_mda_file->header->data_rank == 1)
+        if (_mda_file->header->data_rank < 2 || _mda_file->header->data_rank > 3)
         {
-            logE << "Cannot load mda file data rank == 1" << "\n";
+            logE << "Unsupported MDA data rank " << _mda_file->header->data_rank << "\n";
+            unload();
+            return false;
+        }
+        if (!has_acquired_scan_tree(_mda_file))
+        {
+            logE << "MDA file has no complete acquired scan tree\n";
+            unload();
             return false;
         }
 
@@ -405,11 +524,18 @@ Load_Status MDA_IO<T_real>::load_spectra_volume(std::string path,
     {
         return Load_Status::Failed;
     }
+    if (!has_acquired_scan_tree(_mda_file))
+    {
+        logE << "MDA file has no complete acquired scan tree\n";
+        unload();
+        return Load_Status::Failed;
+    }
     logI<<"mda info ver:"<<_mda_file->header->version<<" data rank:"<<_mda_file->header->data_rank<<"\n";
 
-    if (_mda_file->header->data_rank == 1)
+    if (_mda_file->header->data_rank < 2 || _mda_file->header->data_rank > 3)
     {
-        logE << "Cannot load mda file data rank == 1" << "\n";
+        logE << "Unsupported MDA data rank " << _mda_file->header->data_rank << "\n";
+        unload();
         return Load_Status::Failed;
     }
 
@@ -603,7 +729,15 @@ Load_Status MDA_IO<T_real>::load_spectra_volume(std::string path,
         return Load_Status::Failed;
     }
 
-    elt_arr = nullptr; 
+    if (!grid_has_detector_samples(_mda_file, is_single_row, rows, cols,
+                                   detector_num, samples))
+    {
+        logE << "MDA detector data is incomplete or has inconsistent dimensions\n";
+        unload();
+        return Load_Status::Failed;
+    }
+
+    elt_arr = nullptr;
     if(_scan_info.scaler_maps.contains(STR_ELT + std::to_string(detector_num + 1)) )
     {
         elt_arr = &(_scan_info.scaler_maps.at(STR_ELT + std::to_string(detector_num + 1))->values);
@@ -717,12 +851,16 @@ bool MDA_IO<T_real>::load_spectra_volume_with_callback(std::string path,
 												 data_struct::IO_Callback_Func_Def<T_real> callback_func,
                                                  void *user_data)
 {
+	if (callback_func == nullptr || detector_num_arr.empty())
+	{
+		return false;
+	}
 	// detector , index
 	std::map<size_t, const data_struct::ArrayXXr<T_real>*> elt_arr_map;
 	std::map<size_t, const data_struct::ArrayXXr<T_real>*> ert_arr_map;
 	std::map<size_t, const data_struct::ArrayXXr<T_real>*> incnt_arr_map;
 	std::map<size_t, const data_struct::ArrayXXr<T_real>*> outcnt_arr_map;
-    int16_t max_detecotr_num = 0;
+    size_t max_detecotr_num = 0;
     bool is_single_row = false;
 
     std::FILE *fptr = std::fopen(path.c_str(), "rb");
@@ -745,13 +883,25 @@ bool MDA_IO<T_real>::load_spectra_volume_with_callback(std::string path,
     {
         return false;
     }
+    if (!has_acquired_scan_tree(_mda_file))
+    {
+        logE << "MDA file has no complete acquired scan tree\n";
+        unload();
+        return false;
+    }
+    if (_mda_file->header->data_rank < 2 || _mda_file->header->data_rank > 3)
+    {
+        logE << "Unsupported MDA data rank " << _mda_file->header->data_rank << "\n";
+        unload();
+        return false;
+    }
     logI<<"mda info ver:"<<_mda_file->header->version<<" data rank:"<<_mda_file->header->data_rank<<"\n";
 
     _load_scalers(false, hasNetCDF, false);
 
     for (size_t det : detector_num_arr)
 	{
-		max_detecotr_num = std::max((int16_t)det, max_detecotr_num);
+		max_detecotr_num = std::max(det, max_detecotr_num);
 	}
 
     if (analysis_job != nullptr)
@@ -798,7 +948,8 @@ bool MDA_IO<T_real>::load_spectra_volume_with_callback(std::string path,
         {
             if(_mda_file->header->dimensions[1] == 2000 || _mda_file->header->dimensions[1] == 2048)
             {
-                if(_mda_file->scan->sub_scans[0]->number_detectors-1 < max_detecotr_num)
+                if(_mda_file->scan->sub_scans[0]->number_detectors <= 0 ||
+                   max_detecotr_num >= static_cast<size_t>(_mda_file->scan->sub_scans[0]->number_detectors))
                 {
                     logE<<"Max detectors saved = "<<_mda_file->scan->sub_scans[0]->number_detectors<< "\n";
                     unload();
@@ -828,7 +979,8 @@ bool MDA_IO<T_real>::load_spectra_volume_with_callback(std::string path,
     else if (_mda_file->header->data_rank == 3)
     {
 
-        if(_mda_file->scan->sub_scans[0]->sub_scans[0]->number_detectors-1 < max_detecotr_num)
+        if(_mda_file->scan->sub_scans[0]->sub_scans[0]->number_detectors <= 0 ||
+           max_detecotr_num >= static_cast<size_t>(_mda_file->scan->sub_scans[0]->sub_scans[0]->number_detectors))
         {
             logE<<"Max detectors saved = "<<_mda_file->scan->sub_scans[0]->sub_scans[0]->number_detectors<< "\n";
             unload();
@@ -858,6 +1010,17 @@ bool MDA_IO<T_real>::load_spectra_volume_with_callback(std::string path,
         logE<<"No support for data rank "<< _mda_file->header->data_rank <<"\n";
         unload();
         return false;
+    }
+
+    for (size_t detector_num : detector_num_arr)
+    {
+        if (!grid_has_detector_samples(_mda_file, is_single_row, out_rows,
+                                       out_cols, detector_num, samples))
+        {
+            logE << "MDA detector data is incomplete or has inconsistent dimensions\n";
+            unload();
+            return false;
+        }
     }
 
 	for (size_t detector_num : detector_num_arr)
@@ -1019,11 +1182,18 @@ Load_Status MDA_IO<T_real>::load_integrated_spectra(std::string path,
 		logE << "_mda_file or out_integrated_spectra == nullptr\n";
 		return Load_Status::Failed;
 	}
+    if (!has_acquired_scan_tree(_mda_file))
+    {
+        logE << "MDA file has no complete acquired scan tree\n";
+        unload();
+        return Load_Status::Failed;
+    }
 	logI << "mda info ver:" << _mda_file->header->version << " data rank:" << _mda_file->header->data_rank << "\n";
 
-	if (_mda_file->header->data_rank == 1)
+	if (_mda_file->header->data_rank < 2 || _mda_file->header->data_rank > 3)
 	{
-		logE << "Cannot load mda file data rank == 1\n";
+		logE << "Unsupported MDA data rank " << _mda_file->header->data_rank << "\n";
+		unload();
 		return Load_Status::Failed;
 	}
 
@@ -1143,6 +1313,14 @@ Load_Status MDA_IO<T_real>::load_integrated_spectra(std::string path,
 		unload();
 		return Load_Status::Failed;
 	}
+
+    if (!grid_has_detector_samples(_mda_file, is_single_row, rows, cols,
+                                   detector_num, samples))
+    {
+        logE << "MDA detector data is incomplete or has inconsistent dimensions\n";
+        unload();
+        return Load_Status::Failed;
+    }
 
 	out_integrated_spectra->setZero(samples);
 
@@ -1421,9 +1599,9 @@ void MDA_IO<T_real>::_load_scalers(bool load_int_spec, bool hasNetCDF, bool subt
             {
                 for (int k = 0; k < _mda_file->scan->sub_scans[i]->number_detectors; k++)
                 {
-                    if (_mda_file->scan->sub_scans[0]->detectors[k] != nullptr)
+                    if (_mda_file->scan->sub_scans[i]->detectors[k] != nullptr)
                     {
-                        if( _mda_file->scan->sub_scans[0]->detectors[k]->name != nullptr)
+                        if( _mda_file->scan->sub_scans[i]->detectors[k]->name != nullptr)
                         {
                             std::string key = std::string(_mda_file->scan->sub_scans[i]->detectors[k]->name);
                             std::string label = "";
@@ -1884,15 +2062,12 @@ bool MDA_IO<T_real>::load_henke_from_xdr(const std::string& filename)
 {
     data_struct::Element_Info_Map<T_real>* element_map = data_struct::Element_Info_Map<T_real>::inst();
 
-    std::ifstream fileStream(filename);
-
-    if (false == fileStream.good())
+    std::FILE* xdr_file = fopen(filename.c_str(), "rb");
+    if (xdr_file == nullptr)
     {
         logE << "Opening file " << filename << "\n";
         return false;
     }
-
-    std::FILE* xdr_file = fopen(filename.c_str(), "rb");
 
     XDR* xdrstream;
 #ifndef XDR_HACK
@@ -1903,25 +2078,40 @@ bool MDA_IO<T_real>::load_henke_from_xdr(const std::string& filename)
     xdrstream = xdr_file;
 #endif
 
+    auto close_xdr_file = [&]() {
+#ifndef XDR_HACK
+        xdr_destroy(xdrstream);
+#endif
+        std::fclose(xdr_file);
+    };
+
     int num_elements;
     int num_energies;
     int num_extra_energies;
-    if (xdr_int32_t(xdrstream, &num_elements) == 0)
+    const size_t element_symbol_count =
+        sizeof(data_struct::Element_Symbols) / sizeof(data_struct::Element_Symbols[0]);
+    if (xdr_int32_t(xdrstream, &num_elements) == 0 ||
+        xdr_int32_t(xdrstream, &num_energies) == 0 ||
+        num_elements <= 0 || static_cast<size_t>(num_elements) >= element_symbol_count ||
+        num_energies <= 0 || num_energies > UINT16_MAX)
     {
-        std::fclose(xdr_file);
-        return false;
-    }
-    if (xdr_int32_t(xdrstream, &num_energies) == 0)
-    {
-        std::fclose(xdr_file);
+        close_xdr_file();
         return false;
     }
 
-    element_map->_energies.resize(num_energies);
+    try
+    {
+        element_map->_energies.resize(num_energies);
+    }
+    catch (...)
+    {
+        close_xdr_file();
+        return false;
+    }
     //float *energy_arr = new float[num_energies];
     if (xdr_vector(xdrstream, (char*)&(element_map->_energies)[0], (uint16_t)num_energies, (uint16_t)sizeof(float), (xdrproc_t)xdr_float) == 0)
     {
-        std::fclose(xdr_file);
+        close_xdr_file();
         return false;
     }
 
@@ -1934,64 +2124,97 @@ bool MDA_IO<T_real>::load_henke_from_xdr(const std::string& filename)
         data_struct::Element_Info<T_real>* element = element_map->get_element(i + 1);
         if (element == nullptr)
         {
-            element = new data_struct::Element_Info<T_real>();
+            try
+            {
+                element = new data_struct::Element_Info<T_real>();
+            }
+            catch (...)
+            {
+                close_xdr_file();
+                return false;
+            }
             element->number = i + 1;
             element->name = data_struct::Element_Symbols[i + 1];
             element_map->add_element(element);
         }
         //element->init_f_energies(num_energies);
-        element->f1_atomic_scattering_real.resize(num_energies);
-        element->f2_atomic_scattering_imaginary.resize(num_energies);
+        try
+        {
+            element->f1_atomic_scattering_real.resize(num_energies);
+            element->f2_atomic_scattering_imaginary.resize(num_energies);
+        }
+        catch (...)
+        {
+            close_xdr_file();
+            return false;
+        }
 
         //element_information.
         if (xdr_vector(xdrstream, (char*)&(element->f1_atomic_scattering_real)[0], (uint16_t)num_energies, (uint16_t)sizeof(float), (xdrproc_t)xdr_float) == 0)
         {
-            std::fclose(xdr_file);
+            close_xdr_file();
             return false;
         }
         if (xdr_vector(xdrstream, (char*)&(element->f2_atomic_scattering_imaginary)[0], (uint16_t)num_energies, (uint16_t)sizeof(float), (xdrproc_t)xdr_float) == 0)
         {
-            std::fclose(xdr_file);
+            close_xdr_file();
             return false;
         }
     }
 
-    if (xdr_int32_t(xdrstream, &num_extra_energies) == 0)
+    if (xdr_int32_t(xdrstream, &num_extra_energies) == 0 ||
+        num_extra_energies < 0 || num_extra_energies > UINT16_MAX)
     {
-        std::fclose(xdr_file);
+        close_xdr_file();
         return false;
     }
 
     for (int i = 0; i < num_elements; i++)
     {
         data_struct::Element_Info<T_real>* element = element_map->get_element(i + 1);
-        element->init_extra_energies(num_extra_energies);
+        if (element == nullptr)
+        {
+            close_xdr_file();
+            return false;
+        }
+        try
+        {
+            element->init_extra_energies(num_extra_energies);
+        }
+        catch (...)
+        {
+            close_xdr_file();
+            return false;
+        }
 
         int element_n;
-        if (xdr_int32_t(xdrstream, &element_n) == 0)
+        if (xdr_int32_t(xdrstream, &element_n) == 0 || element_n != i + 1)
         {
-            std::fclose(xdr_file);
+            close_xdr_file();
             return false;
         }
 
-        if (xdr_vector(xdrstream, (char*)&(element->extra_energies)[0], (uint16_t)num_extra_energies, (uint16_t)sizeof(float), (xdrproc_t)xdr_float) == 0)
+        if (num_extra_energies > 0 &&
+            xdr_vector(xdrstream, (char*)&(element->extra_energies)[0], (uint16_t)num_extra_energies, (uint16_t)sizeof(float), (xdrproc_t)xdr_float) == 0)
         {
-            std::fclose(xdr_file);
+            close_xdr_file();
             return false;
         }
-        if (xdr_vector(xdrstream, (char*)&(element->extra_f1)[0], (uint16_t)num_extra_energies, (uint16_t)sizeof(float), (xdrproc_t)xdr_float) == 0)
+        if (num_extra_energies > 0 &&
+            xdr_vector(xdrstream, (char*)&(element->extra_f1)[0], (uint16_t)num_extra_energies, (uint16_t)sizeof(float), (xdrproc_t)xdr_float) == 0)
         {
-            std::fclose(xdr_file);
+            close_xdr_file();
             return false;
         }
-        if (xdr_vector(xdrstream, (char*)&(element->extra_f2)[0], (uint16_t)num_extra_energies, (uint16_t)sizeof(float), (xdrproc_t)xdr_float) == 0)
+        if (num_extra_energies > 0 &&
+            xdr_vector(xdrstream, (char*)&(element->extra_f2)[0], (uint16_t)num_extra_energies, (uint16_t)sizeof(float), (xdrproc_t)xdr_float) == 0)
         {
-            std::fclose(xdr_file);
+            close_xdr_file();
             return false;
         }
     }
 
-    std::fclose(xdr_file);
+    close_xdr_file();
 
     return true;
 }
@@ -2023,7 +2246,14 @@ int mda_get_multiplied_dims(std::string path)
         }
         else if (header->data_rank == 2 || header->data_rank == 3)
         {
-            f_size = header->dimensions[0] * header->dimensions[1];
+            if (header->dimensions[0] > INT_MAX / header->dimensions[1])
+            {
+                logE << "MDA dimensions overflow result size for " << path << "\n";
+            }
+            else
+            {
+                f_size = header->dimensions[0] * header->dimensions[1];
+            }
         }
         else
         {
@@ -2040,6 +2270,10 @@ int mda_get_multiplied_dims(std::string path)
 int mda_get_rank_and_dims(std::string path, size_t* dims)
 {
     int rank = -1;
+    if (dims == nullptr)
+    {
+        return rank;
+    }
     std::FILE* fptr = std::fopen(path.c_str(), "rb");
     if (fptr != nullptr)
     {

@@ -58,6 +58,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <limits>
 
 
 const std::vector<std::string> xrf_analysis_save_names = { STR_FIT_ROI,
@@ -683,6 +684,17 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
     hid_t ocpypl_id, status, src_maps_grp_id, src_analyzed_grp_id, dst_fit_grp_id, src_quant_grp_id, dst_quant_grp_id;
     std::vector<hid_t> hdf5_file_ids;
     std::string group_name = "";
+    auto close_input_files = [&hdf5_file_ids]()
+    {
+        for (hid_t id : hdf5_file_ids)
+        {
+            if (id >= 0)
+            {
+                H5Fclose(id);
+            }
+        }
+        hdf5_file_ids.clear();
+    };
 
     //save to restore later
     hid_t saved_file_id = _cur_file_id;
@@ -701,19 +713,50 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
     if(hdf5_file_ids.size() > 1)
     {
         hid_t file_id = H5Fcreate(avg_filename.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+        if (file_id < 0)
+        {
+            logE << "Could not create average file " << avg_filename << "\n";
+            close_input_files();
+            _cur_file_id = saved_file_id;
+            return false;
+        }
 
         hid_t dst_maps_grp_id = H5Gcreate(file_id, "MAPS", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        if (dst_maps_grp_id < 0)
+        {
+            logE << "Could not create MAPS group in " << avg_filename << "\n";
+            H5Fclose(file_id);
+            close_input_files();
+            _cur_file_id = saved_file_id;
+            return false;
+        }
 
         ocpypl_id = H5Pcreate(H5P_OBJECT_COPY);
+        if (ocpypl_id < 0)
+        {
+            logE << "Could not create HDF5 copy properties for " << avg_filename << "\n";
+            H5Gclose(dst_maps_grp_id);
+            H5Fclose(file_id);
+            close_input_files();
+            _cur_file_id = saved_file_id;
+            return false;
+        }
         status = H5Pset_copy_object(ocpypl_id, H5O_COPY_MERGE_COMMITTED_DTYPE_FLAG);
 
         src_maps_grp_id = H5Gopen(hdf5_file_ids[0], "MAPS", H5P_DEFAULT);
-        //Copy Scan and Scalers
-        if(src_maps_grp_id > -1)
+        if (src_maps_grp_id < 0)
         {
-            status = H5Ocopy(src_maps_grp_id, "Scan", dst_maps_grp_id, "Scan", ocpypl_id, H5P_DEFAULT);
-            status = H5Ocopy(src_maps_grp_id, "Scalers", dst_maps_grp_id, "Scalers", ocpypl_id, H5P_DEFAULT);
+            logE << "Could not open MAPS group in first average input\n";
+            H5Pclose(ocpypl_id);
+            H5Gclose(dst_maps_grp_id);
+            H5Fclose(file_id);
+            close_input_files();
+            _cur_file_id = saved_file_id;
+            return false;
         }
+        //Copy Scan and Scalers
+        status = H5Ocopy(src_maps_grp_id, "Scan", dst_maps_grp_id, "Scan", ocpypl_id, H5P_DEFAULT);
+        status = H5Ocopy(src_maps_grp_id, "Scalers", dst_maps_grp_id, "Scalers", ocpypl_id, H5P_DEFAULT);
 
         //Average XRF_Analyzed
         _generate_avg_analysis(src_maps_grp_id, dst_maps_grp_id, "MAPS", ocpypl_id, hdf5_file_ids);
@@ -724,6 +767,13 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
         if(src_analyzed_grp_id > -1)
         {
             dst_fit_grp_id = H5Gcreate(dst_maps_grp_id, group_name.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            if (dst_fit_grp_id < 0)
+            {
+                H5Gclose(src_analyzed_grp_id);
+                logW << "Could not create Spectra group in " << avg_filename << "\n";
+            }
+            else
+            {
 
             _gen_average("/MAPS/"+group_name+"/Elapsed_Livetime", "Elapsed_Livetime", src_analyzed_grp_id, dst_fit_grp_id, ocpypl_id, hdf5_file_ids);
             _gen_average("/MAPS/"+group_name+"/Elapsed_Realtime", "Elapsed_Realtime", src_analyzed_grp_id, dst_fit_grp_id, ocpypl_id, hdf5_file_ids);
@@ -741,6 +791,7 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
 
             H5Gclose(dst_fit_grp_id);
             H5Gclose(src_analyzed_grp_id);
+            }
         }
 
         //Average Quantification
@@ -750,20 +801,34 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
             dst_quant_grp_id = H5Gopen(dst_maps_grp_id, "Quantification", H5P_DEFAULT);
             if(dst_quant_grp_id < 0)
                 dst_quant_grp_id = H5Gcreate(dst_maps_grp_id, "Quantification", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
-
+            if (dst_quant_grp_id < 0)
+            {
+                logW << "Could not create Quantification group in " << avg_filename << "\n";
+                H5Gclose(src_quant_grp_id);
+            }
+            else
+            {
             hid_t dst_calib_fit_grp_id = H5Gopen(dst_quant_grp_id, "Calibration", H5P_DEFAULT);
             if(dst_calib_fit_grp_id < 0)
                 dst_calib_fit_grp_id = H5Gcreate(dst_quant_grp_id, "Calibration", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
 
-            hid_t cablib_grp_id = H5Gopen(src_quant_grp_id, "Calibration", H5P_DEFAULT);
-            if (cablib_grp_id > -1)
+            if (dst_calib_fit_grp_id >= 0)
             {
+              hid_t cablib_grp_id = H5Gopen(src_quant_grp_id, "Calibration", H5P_DEFAULT);
+              if (cablib_grp_id > -1)
+              {
                 for (std::string analysis_grp_name : xrf_analysis_save_names)
                 {
                     hid_t src_fit_grp_id = H5Gopen(cablib_grp_id, analysis_grp_name.c_str(), H5P_DEFAULT);
                     if (src_fit_grp_id > -1)
                     {
                         dst_fit_grp_id = H5Gcreate(dst_calib_fit_grp_id, analysis_grp_name.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+                        if (dst_fit_grp_id < 0)
+                        {
+                            logW << "Could not create calibration group " << analysis_grp_name << "\n";
+                            H5Gclose(src_fit_grp_id);
+                            continue;
+                        }
                         std::string chan_name_loc = analysis_grp_name + "/" + STR_CALIB_LABELS;
                         status = H5Ocopy(cablib_grp_id, chan_name_loc.c_str(), dst_calib_fit_grp_id, chan_name_loc.c_str(), ocpypl_id, H5P_DEFAULT);
                         // copy element info index and names 
@@ -796,8 +861,13 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
                     }
                 }
                 H5Gclose(cablib_grp_id);
+              }
+              H5Gclose(dst_calib_fit_grp_id);
             }
-            H5Gclose(dst_calib_fit_grp_id);
+            else
+            {
+                logW << "Could not create Calibration group in " << avg_filename << "\n";
+            }
             
             status = H5Ocopy(src_quant_grp_id, "Number_Of_Standards", dst_quant_grp_id, "Number_Of_Standards", ocpypl_id, H5P_DEFAULT);
 
@@ -806,7 +876,8 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
             {
                 int num_standards = 0;
                 hid_t dspace = H5Dget_space(num_stand_id);
-                if (H5Dread(num_stand_id, H5T_NATIVE_INT, dspace, dspace, H5P_DEFAULT, &num_standards) > -1)
+                if (dspace >= 0 && H5Dread(num_stand_id, H5T_NATIVE_INT, dspace, dspace, H5P_DEFAULT, &num_standards) > -1 &&
+                    num_standards >= 0 && num_standards <= 10000)
                 {
                     for (int i = 0; i < num_standards; i++)
                     {
@@ -814,6 +885,13 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
                         std::string whole_standard_name = "MAPS/Quantification/" + standard_group_name;
                         hid_t standard_grp_id = H5Gopen(src_quant_grp_id, standard_group_name.c_str(), H5P_DEFAULT);
                         hid_t dst_standard_id = H5Gcreate(dst_quant_grp_id, standard_group_name.c_str(), H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+                        if (standard_grp_id < 0 || dst_standard_id < 0)
+                        {
+                            if (standard_grp_id >= 0) H5Gclose(standard_grp_id);
+                            if (dst_standard_id >= 0) H5Gclose(dst_standard_id);
+                            logW << "Could not open or create standard group " << standard_group_name << "\n";
+                            continue;
+                        }
                         status = H5Ocopy(standard_grp_id, "Element_Weights", dst_standard_id, "Element_Weights", ocpypl_id, H5P_DEFAULT);
                         status = H5Ocopy(standard_grp_id, "Element_Weights_Names", dst_standard_id, "Element_Weights_Names", ocpypl_id, H5P_DEFAULT);
                         status = H5Ocopy(standard_grp_id, "Scalers", dst_standard_id, "Scalers", ocpypl_id, H5P_DEFAULT);
@@ -824,11 +902,12 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
                         H5Gclose(dst_standard_id);
                     }
                 }
-                H5Sclose(dspace);
+                if (dspace >= 0) H5Sclose(dspace);
                 H5Dclose(num_stand_id);
             }
             H5Gclose(dst_quant_grp_id);
             H5Gclose(src_quant_grp_id);
+            }
         }
 
         status = H5Ocopy(src_maps_grp_id, "version", dst_maps_grp_id, "version", ocpypl_id, H5P_DEFAULT);
@@ -872,16 +951,43 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
 //    if (status == 0)
     {
         hid_t dset_id = H5Dopen2(src_fit_grp_id, dataset_name.c_str(), H5P_DEFAULT);
+        if (dset_id < 0)
+        {
+            logW << "Could not open dataset " << full_hdf5_path << " " << dataset_name << "\n";
+            return;
+        }
         hid_t dataspace_id = H5Dget_space(dset_id);
         hid_t file_type = H5Dget_type(dset_id);
         hid_t props = H5Dget_create_plist(dset_id);
+        if (dataspace_id < 0 || file_type < 0 || props < 0)
+        {
+            logW << "Could not inspect dataset " << full_hdf5_path << " " << dataset_name << "\n";
+            if (props >= 0) H5Pclose(props);
+            if (file_type >= 0) H5Tclose(file_type);
+            if (dataspace_id >= 0) H5Sclose(dataspace_id);
+            H5Dclose(dset_id);
+            return;
+        }
         hid_t dst_dset_id = H5Dcreate(dst_fit_grp_id, dataset_name.c_str(), file_type, dataspace_id, H5P_DEFAULT, props, H5P_DEFAULT);
         if (dst_dset_id < 1)
         {
-            //logI<<""<<full_hdf5_path<< " " <<dataset_name<<"\n";
+            H5Pclose(props);
+            H5Tclose(file_type);
+            H5Sclose(dataspace_id);
+            H5Dclose(dset_id);
             return;
         }
         int rank = H5Sget_simple_extent_ndims(dataspace_id);
+        if (rank <= 0 || rank > H5S_MAX_RANK)
+        {
+            logW << "Invalid dataset rank for " << full_hdf5_path << " " << dataset_name << "\n";
+            H5Dclose(dst_dset_id);
+            H5Pclose(props);
+            H5Tclose(file_type);
+            H5Sclose(dataspace_id);
+            H5Dclose(dset_id);
+            return;
+        }
 
         hsize_t* tmp_dims = new hsize_t[rank];
         hsize_t* dims_in = new hsize_t[rank];
@@ -889,6 +995,13 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
         if (status_n < 0)
         {
             logW << "could not get dataset dimensions for " << full_hdf5_path << " " << dataset_name << "\n";
+            delete[] dims_in;
+            delete[] tmp_dims;
+            H5Dclose(dst_dset_id);
+            H5Pclose(props);
+            H5Tclose(file_type);
+            H5Sclose(dataspace_id);
+            H5Dclose(dset_id);
             return;
         }
 
@@ -900,7 +1013,8 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
             {
                 // ran into a bug where detectors had different dims for counts per sec. need to check the min and use that to generate avg
                 hid_t tdataspace_id = H5Dget_space(det_analysis_dset_id);
-                status_n = H5Sget_simple_extent_dims(tdataspace_id, &tmp_dims[0], NULL);
+                const int other_rank = tdataspace_id >= 0 ? H5Sget_simple_extent_ndims(tdataspace_id) : -1;
+                status_n = other_rank == rank ? H5Sget_simple_extent_dims(tdataspace_id, &tmp_dims[0], NULL) : -1;
                 if (status_n > -1)
                 {
                     for (int i = 0; i < rank; i++)
@@ -912,6 +1026,14 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                     }
                     analysis_ids.push_back(det_analysis_dset_id);
                 }
+                else
+                {
+                    H5Dclose(det_analysis_dset_id);
+                }
+                if (tdataspace_id >= 0)
+                {
+                    H5Sclose(tdataspace_id);
+                }
             }
         }
 
@@ -920,6 +1042,20 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
         for (int i = 0; i < rank; i++)
         {
             offset_rank[i] = 0;
+            if (dims_in[i] == 0 || dims_in[i] > static_cast<hsize_t>(std::numeric_limits<long long>::max() / total))
+            {
+                logW << "Invalid or overflowing dimensions for " << full_hdf5_path << " " << dataset_name << "\n";
+                delete[] offset_rank;
+                delete[] dims_in;
+                delete[] tmp_dims;
+                for (hid_t analysis_id : analysis_ids) H5Dclose(analysis_id);
+                H5Dclose(dst_dset_id);
+                H5Pclose(props);
+                H5Tclose(file_type);
+                H5Sclose(dataspace_id);
+                H5Dclose(dset_id);
+                return;
+            }
             total *= (long long)dims_in[i];
         }
 
@@ -939,7 +1075,7 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                 hsize_t* offset = new hsize_t[rank];
                 hsize_t* chunk_dims = new hsize_t[rank];
                 unsigned long chunk_total = 1;
-                error = H5Pget_chunk(dataspace_id, rank, chunk_dims);
+                error = H5Pget_chunk(props, rank, chunk_dims);
                 if (error < 0)
                 {
                     for (int i = 0; i < rank; i++)
@@ -1049,7 +1185,7 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                 hsize_t* offset = new hsize_t[rank];
                 hsize_t* chunk_dims = new hsize_t[rank];
                 unsigned long chunk_total = 1;
-                error = H5Pget_chunk(dataspace_id, rank, chunk_dims);
+                error = H5Pget_chunk(props, rank, chunk_dims);
                 if (error < 0)
                 {
                     for (int i = 0; i < rank; i++)
@@ -1162,6 +1298,9 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
         delete [] tmp_dims;
         H5Dclose(dset_id);
         H5Dclose(dst_dset_id);
+        H5Pclose(props);
+        H5Tclose(file_type);
+        H5Sclose(dataspace_id);
     }
 }
 
@@ -3124,6 +3263,11 @@ void HDF5_IO::add_exchange_layout(std::string dataset_file)
     logI  << dataset_file << "\n";
     hid_t saved_file_id = _cur_file_id;
     hid_t file_id = H5Fopen(dataset_file.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
+    if (file_id < 0)
+    {
+        logW << "Failed to open file " << dataset_file << "\n";
+        return;
+    }
 
     std::string exchange_fits[4] = { STR_FIT_GAUSS_MATRIX, STR_FIT_ROI, STR_FIT_NNLS, STR_FIT_GAUSS_MATRIX };
     std::string exchange_normalize[4] = {STR_DS_IC, "", "", ""};
