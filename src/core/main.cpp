@@ -122,7 +122,9 @@ void help()
     logit_s<<"--add-v9layout : Generate .h5 file which has v9 layout able to open in IDL MAPS software. \n";
     logit_s<<"--add-exchange : Add exchange group into hdf5 file with normalized data.\n";
     logit_s<< "--export-csv : Export Integrated spec, fitted, background to csv file.\n";
-    logit_s<< "--generate-stats : Generate element_statistics.csv from analyzed detector files and matching ROIs.\n";
+    logit_s<< "--generate-stats : Generate element_statistics.csv from <dir>/img.dat. Uses --files (all when omitted),\n";
+    logit_s<< "                   --detectors/--detector-range, and matching <dir>/rois. Includes counts/s and ug/cm2\n";
+    logit_s<< "                   statistics normalized by SR_CURRENT, US_IC, and DS_IC.\n";
 	logit_s<< "--update-theta : <theta_pv_string> Update the theta dataset value using theta_pv_string as new pv string ref.\n";
 //    logit_s<< "--update-scalers : If scalers pv's have been changed in maps_fit_parameters_override.txt file, you can run this to just update scaler values without refitting.\n";
 	logit_s << "--update-amps <us_amp>,<ds_amp>: Updates upstream and downstream amps if they changed inbetween scans.\n";
@@ -142,6 +144,11 @@ void help()
     logit_s<<"  roi : element energy region of interest \n";
     logit_s<<"  roi_plus : SVD method \n";
     logit_s<<"  nnls : Non-Negative Least Squares \n";
+#if defined(_BUILD_WITH_METAL)
+    logit_s<<"  gpu_nnls : GPU-accelerated NNLS using Apple Metal \n";
+#elif defined(_BUILD_WITH_CUDA)
+    logit_s<<"  gpu_nnls : GPU-accelerated NNLS using NVIDIA CUDA \n";
+#endif
     logit_s<<"  tails : Fit with multiple parameters \n";
     logit_s<<"  matrix : Fit with locked parameters \n\n";
     logit_s<<"Dataset: "<<"\n";
@@ -161,6 +168,8 @@ void help()
     logit_s<<"xrf_maps --fit roi,matrix,nnls --quantify-with maps_standard.txt --dir /data/dataset1 \n";
     logit_s<<"   Perform optimization of an integrated roi spectra \n";
     logit_s<<"xrf_maps  --optimize-rois --quantify-rois-with maps_standardinfo.txt --quantify-fit roi,matrix,nnls --dir /data/dataset1 \n";
+    logit_s<<"   Generate element statistics for detectors 0 through 3, including matching ROIs \n";
+    logit_s<<"xrf_maps --generate-stats --detector-range 0:3 --dir /data/dataset1 \n";
 }
 
 // ----------------------------------------------------------------------------
