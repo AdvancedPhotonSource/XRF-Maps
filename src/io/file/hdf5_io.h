@@ -50,7 +50,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #define HDF5_IO_H
 
 #include <codecvt>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <locale>
 #include <list>
 #include <mutex>
@@ -961,8 +963,6 @@ public:
         {
           xpath = ray_path;
         }
-        int max_arracy_cntr = -1;
-        int max_ii_cntr = -1;
         Eigen::Index interferometer_amt = 0;
     
         std::map<int, Spectra_Line<T_real>> spectra_rows;
@@ -1100,6 +1100,12 @@ public:
                     if(load_val)
                     {
                         hid_t dataspace_id = H5Dget_space(ss_id);
+                        if (dataspace_id < 0)
+                        {
+                            _close_h5_objects(close_map);
+                            logE << "Could not open the interferometer dataspace.\n";
+                            return false;
+                        }
                         close_map.push({ dataspace_id, H5O_DATASPACE });
                         int rank = H5Sget_simple_extent_ndims(dataspace_id);
                         if (rank != 2)
@@ -1111,12 +1117,25 @@ public:
                         std::vector<hsize_t> dims_in(rank);
                         hsize_t offset[2] = {0,0};
                         int status_n = H5Sget_simple_extent_dims(dataspace_id, &dims_in[0], nullptr);
-                        if (status_n < 0)
+                        const hsize_t max_eigen_size = static_cast<hsize_t>(std::numeric_limits<Eigen::Index>::max());
+                        if (status_n < 0 || dims_in[0] == 0 || dims_in[1] <= array_ctr_idx ||
+                            dims_in[0] > max_eigen_size ||
+                            dims_in[1] > max_eigen_size || dims_in[0] > max_eigen_size / dims_in[1])
                         {
                             _close_h5_objects(close_map);
-                            logE << "Failed to get interferometer dims\n";
+                            logE << "Invalid interferometer dimensions. Expected a non-empty rank-2 "
+                                 << "dataset with at least " << (array_ctr_idx + 1) << " columns.\n";
                             return false;
                         }
+
+                        const Eigen::Index dataset_interferometer_amt = static_cast<Eigen::Index>(dims_in[1]);
+                        if (interferometer_amt != 0 && interferometer_amt != dataset_interferometer_amt)
+                        {
+                            _close_h5_objects(close_map);
+                            logE << "Interferometer datasets have inconsistent column counts.\n";
+                            return false;
+                        }
+                        interferometer_amt = dataset_interferometer_amt;
 
                         data_struct::ArrayXXr<T_real> interferometer_row;
                         interferometer_row.resize(dims_in[0], dims_in[1]);
@@ -1124,19 +1143,28 @@ public:
                         if(_read_h5d<T_real>(ss_id, dataspace_id, dataspace_id, H5P_DEFAULT, interferometer_row.data()) == 0)
                         {
                             
-                            for(int c = 0; c < interferometer_row.rows(); c++)
+                            for(Eigen::Index c = 0; c < interferometer_row.rows(); c++)
                             {
                                 data_struct::ArrayTr<T_real> irow;
                                 irow.resize(interferometer_row.cols());
-                                for(int ii = 0; ii < interferometer_row.cols(); ii++)
+                                for(Eigen::Index ii = 0; ii < interferometer_row.cols(); ii++)
                                 {
                                     irow[ii] = interferometer_row(c, ii);
                                 }
-                                interferometer_amt = interferometer_row.cols();
-                                int ii_idx = int(irow[intf_ctr_idx]);
-                                int arr_idx = int(irow[array_ctr_idx]);
-                                max_arracy_cntr = std::max(max_arracy_cntr, arr_idx);
-                                max_ii_cntr = std::max(max_ii_cntr, ii_idx);
+
+                                const long double ii_value = static_cast<long double>(irow[intf_ctr_idx]);
+                                const long double arr_value = static_cast<long double>(irow[array_ctr_idx]);
+                                const long double max_counter = static_cast<long double>(std::numeric_limits<int>::max());
+                                if (!std::isfinite(ii_value) || !std::isfinite(arr_value) ||
+                                    ii_value < 0 || arr_value < 0 ||
+                                    ii_value > max_counter || arr_value > max_counter ||
+                                    std::trunc(ii_value) != ii_value || std::trunc(arr_value) != arr_value)
+                                {
+                                    logW << "Skipping interferometer row with invalid counter values.\n";
+                                    continue;
+                                }
+
+                                const int ii_idx = static_cast<int>(ii_value);
                                 interferometer_rows[ii_idx] = irow;
                             }
                         }
@@ -1144,66 +1172,102 @@ public:
                 }
             }
 
-            if(max_arracy_cntr == -1)
+            if(interferometer_rows.empty())
             {
                 _close_h5_objects(close_map);
                 logE <<  "Could not load any interferometer data.\n";
                 return false;
             }
 
-            interferometer_avg.resize(max_arracy_cntr, interferometer_amt);
-            
-            // average interferomerter data
-            Eigen::Index start_idx = 1;
-            Eigen::Index end_idx = 0;
-            T_real cnt = 0.;
-            Eigen::Index last_cntr_val = static_cast<int>(interferometer_rows[1][array_ctr_idx]);
-            // start at 2 to check previous value is diff
-            for(int ii = 2; ii< max_ii_cntr; ii++)
+            int max_array_counter = -1;
+            for (const auto& [ii_idx, irow] : interferometer_rows)
             {
-                if(interferometer_rows.contains(ii))
+                (void)ii_idx;
+                if (irow.size() != interferometer_amt)
                 {
-                    Eigen::Index curr_cntr_val = static_cast<int>(interferometer_rows[ii][array_ctr_idx]);
-                    if(curr_cntr_val != last_cntr_val)
+                    _close_h5_objects(close_map);
+                    logE << "Interferometer rows have inconsistent column counts.\n";
+                    return false;
+                }
+                max_array_counter = std::max(max_array_counter, static_cast<int>(irow[array_ctr_idx]));
+            }
+
+            // The highest counter value is the terminal transition after the
+            // last Xspress3 point, so it is the output count rather than an
+            // output row index. Preserve that acquisition convention while
+            // checking the value before using it as an allocation size.
+            if (max_array_counter <= 0 ||
+                static_cast<uintmax_t>(max_array_counter) >
+                    static_cast<uintmax_t>(std::numeric_limits<Eigen::Index>::max()))
+            {
+                _close_h5_objects(close_map);
+                logE << "Interferometer array counter is out of range.\n";
+                return false;
+            }
+
+            const Eigen::Index array_counter_count = static_cast<Eigen::Index>(max_array_counter);
+            if (array_counter_count <= 0 ||
+                static_cast<size_t>(array_counter_count) > interferometer_rows.size())
+            {
+                _close_h5_objects(close_map);
+                logE << "Interferometer array counters are sparse or out of range.\n";
+                return false;
+            }
+
+            interferometer_avg.setZero(array_counter_count, interferometer_amt);
+            std::vector<size_t> interferometer_counts(static_cast<size_t>(array_counter_count), 0);
+
+            // Iterate over rows that actually exist instead of assuming that
+            // interferometer counters begin at one and are contiguous.
+            for (const auto& [ii_idx, irow] : interferometer_rows)
+            {
+                (void)ii_idx;
+                const Eigen::Index arr_idx = static_cast<Eigen::Index>(irow[array_ctr_idx]);
+                if (arr_idx == array_counter_count)
+                {
+                    continue;
+                }
+                if (arr_idx < 0 || arr_idx >= array_counter_count)
+                {
+                    _close_h5_objects(close_map);
+                    logE << "Interferometer array counter is out of range.\n";
+                    return false;
+                }
+                size_t& count = interferometer_counts[static_cast<size_t>(arr_idx)];
+                if (count == 0)
+                {
+                    for (Eigen::Index c = 0; c < 3; c++)
                     {
-                        end_idx = ii;
-                        // zero out the row
-                        for(Eigen::Index c=0; c<interferometer_amt; c++)
-                        {
-                            if(c < 3) // first 3 are conuters
-                            {
-                                interferometer_avg(last_cntr_val, c) = interferometer_rows.at(start_idx)[c];
-                            }
-                            else // zero out the rest
-                            {
-                                interferometer_avg(last_cntr_val, c) = 0.0;
-                            }
-                        }
-                        
-                        cnt = 0.0;
-                        for(Eigen::Index i=start_idx; i<end_idx; i++)
-                        {
-                            for(Eigen::Index c=3; c<interferometer_amt; c++)
-                            {
-                                interferometer_avg(last_cntr_val, c) += interferometer_rows.at(i)[c];
-                            }
-                            cnt += 1.0;
-                        }
-                        //logI<<"Start "<<start_idx<<" , End "<<end_idx<<" , cnt "<<cnt<<" sum val "<<interferometer_avg(last_cntr_val, 3)<<" avg val "<<interferometer_avg(last_cntr_val, 3) /cnt<<"/n";
-                        if(cnt > 1.0)
-                        {
-                            // avg
-                            for(Eigen::Index c=3; c<interferometer_amt; c++)
-                            {
-                                interferometer_avg(last_cntr_val, c) /= cnt;
-                            }
-                        }
-                        //logI<<"Start "<<start_idx<<" , End "<<end_idx<<" , cnt "<<cnt<<" sum val "<<interferometer_avg(cur_row, 3)<<" avg val "<<(*interferometer_avg)(cur_row, 3) /cnt<<"/n";
-                        start_idx = end_idx;
-                        
-                        last_cntr_val = static_cast<int>(interferometer_rows[ii][array_ctr_idx]);
+                        interferometer_avg(arr_idx, c) = irow[c];
                     }
                 }
+                for (Eigen::Index c = 3; c < interferometer_amt; c++)
+                {
+                    interferometer_avg(arr_idx, c) += irow[c];
+                }
+                count++;
+            }
+
+            size_t missing_array_counters = 0;
+            for (Eigen::Index arr_idx = 0; arr_idx < array_counter_count; arr_idx++)
+            {
+                const size_t count = interferometer_counts[static_cast<size_t>(arr_idx)];
+                if (count == 0)
+                {
+                    missing_array_counters++;
+                }
+                else if (count > 1)
+                {
+                    for (Eigen::Index c = 3; c < interferometer_amt; c++)
+                    {
+                        interferometer_avg(arr_idx, c) /= static_cast<T_real>(count);
+                    }
+                }
+            }
+            if (missing_array_counters > 0)
+            {
+                logW << "Interferometer data is missing " << missing_array_counters
+                     << " array counter entries; corresponding output rows remain zero.\n";
             }
             interferometer_rows.clear(); 
             /*
@@ -1259,10 +1323,10 @@ public:
                     {
                         if(first)
                         {
-                            spec_vol->resize_and_zero(1, max_arracy_cntr, spec_row.samples_size());
+                            spec_vol->resize_and_zero(1, array_counter_count, spec_row.samples_size());
                             // set this for initializeing scalers
                             scan_info.meta_info.requested_rows = 1;
-                            scan_info.meta_info.requested_cols = max_arracy_cntr;
+                            scan_info.meta_info.requested_cols = array_counter_count;
                             scan_info.initialize_scaler_map(STR_ARRAY_COUNTER);
                             scan_info.initialize_scaler_map(STR_RESET_TICKS);
                             scan_info.initialize_scaler_map(STR_RESET_COUNT);
