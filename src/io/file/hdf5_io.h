@@ -444,7 +444,7 @@ public:
 
                     spectra->recalc_elapsed_livetime();
 
-                    const size_t samples_to_copy = std::min(spectra->size(), static_cast<size_t>(count_row[0]));
+                    const size_t samples_to_copy = std::min(static_cast<size_t>(spectra->size()), static_cast<size_t>(count_row[0]));
                     for (size_t s = 0; s < samples_to_copy; s++)
                     {
                         (*spectra)[s] = buffer[(count_row[1] * s) + col];
@@ -1757,7 +1757,7 @@ public:
                     _close_h5_objects(close_map);
                     return false;
                 }
-                if (spec_row.empty() || spec_row.size() < pos_count[0] || spec_row[0].size() == 0)
+                if (spec_row.size() == 0 || spec_row.size() < pos_count[0] || spec_row[0].size() == 0)
                 {
                     _close_h5_objects(close_map);
                     logE << "Spectra and position counts are inconsistent.\n";
@@ -8519,7 +8519,7 @@ public:
                     //for(auto& shell_itr : quant_itr.second)
                     for (const auto& calib_itr : quant_scaler_itr.second.curve_quant_map)
                     {
-                        char label[10] = { 0 };
+                        char label[50] = { 0 };
                         //int element_offset = 0;
                         //create dataset for different shell curves
                         std::vector<T_real> calibration_curve;
@@ -8575,8 +8575,8 @@ public:
 
                         for (size_t k = 0; k < calibration_curve_labels.size(); k++)
                         {
-                            memset(label, 0, 10);
-                            calibration_curve_labels[k].copy(&label[0], 9);
+                            memset(label, 0, sizeof(label));
+                            calibration_curve_labels[k].copy(&label[0], sizeof(label) - 1);
                             offset[1] = k;
                             count[1] = 1;
                             status = H5Sselect_hyperslab(q_dataspace_label_id, H5S_SELECT_SET, offset, nullptr, count, nullptr);
@@ -9442,6 +9442,7 @@ public:
             names_array[i].copy(tmp_char, 254);
             units_array[i].copy(unit_char, 254);
             H5Sselect_hyperslab(name_space, H5S_SELECT_SET, single_offset, nullptr, single_count, nullptr);
+            H5Sselect_hyperslab(unit_space, H5S_SELECT_SET, single_offset, nullptr, single_count, nullptr);
             if (H5Dwrite(names_id, dtype, mem_single_space, name_space, H5P_DEFAULT, (void*)tmp_char) < 0 ||
                 H5Dwrite(units_id, dtype, mem_single_space, unit_space, H5P_DEFAULT, (void*)unit_char) < 0) return false;
         }
