@@ -46,6 +46,7 @@ POSSIBILITY OF SUCH DAMAGE.
 /// Initial Author <2016>: Arthur Glowacki
 
 #include "core/command_line_parser.h"
+#include "core/dataset_file_selection.h"
 #include "core/process_streaming.h"
 #include "core/process_whole.h"
 #include "core/element_statistics.h"
@@ -153,7 +154,10 @@ void help()
     logit_s<<"  matrix : Fit with locked parameters \n\n";
     logit_s<<"Dataset: "<<"\n";
     logit_s<<"--dir : Dataset directory \n";
-    logit_s<<"--files : Dataset files: comma (',') separated if multiple \n";    
+    logit_s<<"--files : Dataset files: comma (',') separated if multiple \n";
+    logit_s<<"--files-prefix : Filename template used with --files-range. Use %d for no padding or %Nd/%0Nd\n";
+    logit_s<<"                 for N-digit zero padding (for example, Scan_%4d.h5).\n";
+    logit_s<<"--files-range : Inclusive START:END scan-number range used with --files-prefix (for example, 1:100).\n";
 #ifdef _BUILD_WITH_ZMQ
     logit_s<<"Network: \n";
     logit_s<<"--streamin [source ip] : Accept a ZMQ stream of spectra to process. Source ip defaults to localhost (must compile with -DBUILD_WITH_ZMQ option) \n";
@@ -164,6 +168,8 @@ void help()
     logit_s<<"xrf_maps --fit roi,matrix --dir /data/dataset1 \n";
     logit_s<<"   Perform roi and matrix analysis on the directory /data/dataset1 but only process scan1 and scan2 \n";
     logit_s<<"xrf_maps --fit roi,matrix --dir /data/dataset1 --files scan1.mda,scan2.mda \n";
+    logit_s<<"   Process Scan_0001.h5 through Scan_0100.h5 using a generated filename list \n";
+    logit_s<<"xrf_maps --fit roi,matrix --dir /data/dataset1 --files-prefix 'Scan_%4d.h5' --files-range 1:100 \n";
     logit_s<<"   Perform roi, matrix, and nnls  analysis on the directory /data/dataset1, use maps_standard.txt information for quantification \n";
     logit_s<<"xrf_maps --fit roi,matrix,nnls --quantify-with maps_standard.txt --dir /data/dataset1 \n";
     logit_s<<"   Perform optimization of an integrated roi spectra \n";
@@ -480,10 +486,18 @@ int set_dir_and_files(Command_Line_Parser& clp, data_struct::Analysis_Job<T_real
     //We save our ouput file in $dataset_directory/img.dat  Make sure we create this directory if it doesn't exist
     io::file::check_and_create_dirs(analysis_job.output_dir);
 
+    const std::optional<std::vector<std::string>> generated_files =
+        dataset_file_selection::generated_filenames_from_options(clp);
+
     //Look if files were specified
     std::string dset_file = clp.get_option("--files");
+    if (generated_files.has_value())
+    {
+        analysis_job.dataset_files = *generated_files;
+        analysis_job.optimize_dataset_files = *generated_files;
+    }
     //if they were not then look for them in $dataset_directory/mda
-    if (dset_file.length() < 1 || dset_file == "all")
+    else if (dset_file.length() < 1 || dset_file == "all")
     {
         std::vector<std::string> flist;
 
@@ -1053,7 +1067,13 @@ int run_generate_statistics(Command_Line_Parser& clp)
         std::replace(analysis_job.output_dir.begin(), analysis_job.output_dir.end(), '/', DIR_END_CHAR);
     }
 
-    if (clp.option_exists("--files"))
+    const std::optional<std::vector<std::string>> generated_files =
+        dataset_file_selection::generated_filenames_from_options(clp);
+    if (generated_files.has_value())
+    {
+        analysis_job.dataset_files = *generated_files;
+    }
+    else if (clp.option_exists("--files"))
     {
         const std::string files_option = clp.get_option("--files");
         if (files_option == "all")
@@ -1097,7 +1117,7 @@ int main(int argc, char* argv[])
 
     Command_Line_Parser clp(argc, argv);
 
-    if (clp.option_exists("-h"))
+    if (clp.option_exists("-h") || clp.option_exists("--help"))
     {
         help();
         return 0;

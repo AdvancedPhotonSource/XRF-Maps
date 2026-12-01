@@ -447,6 +447,8 @@ ENDIF()
 #--------------- start xrf maps exec -----------------
 add_executable(xrf_maps
     src/core/command_line_parser.h
+    src/core/dataset_file_selection.cpp
+    src/core/dataset_file_selection.h
     src/core/main.cpp
 )
 
@@ -771,4 +773,22 @@ if(BUILD_TESTS)
     )
 
     gtest_discover_tests(test_basic_serializer)
+
+    add_executable(test_dataset_file_selection
+        test/unit/test_dataset_file_selection.cpp
+        src/core/dataset_file_selection.cpp
+    )
+
+    set_target_properties(test_dataset_file_selection PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED YES
+        CXX_EXTENSIONS NO
+    )
+
+    foreach(CompilerFlag ${CompilerFlags})
+        set_target_properties(test_dataset_file_selection PROPERTIES ${CompilerFlag} ${PROJECT_SOURCE_DIR}/bin)
+    endforeach()
+
+    target_link_libraries(test_dataset_file_selection PRIVATE GTest::gtest_main)
+    gtest_discover_tests(test_dataset_file_selection)
 endif()

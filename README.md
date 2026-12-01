@@ -92,6 +92,8 @@ Fitting Routines:
 Dataset:
 --dir : Dataset directory
 --files : Dataset files: comma (',') separated if multiple
+--files-prefix : Filename template used with --files-range. Use %d for no padding or %Nd/%0Nd for N-digit zero padding
+--files-range : Inclusive START:END scan-number range used with --files-prefix
 Network:
 --streamin [source ip] : Accept a ZMQ stream of spectra to process. Source ip defaults to localhost (must compile with -DBUILD_WITH_ZMQ option)
 --streamout : Streams the analysis counts over a ZMQ stream (must compile with -DBUILD_WITH_ZMQ option)
@@ -101,6 +103,8 @@ Examples:
 xrf_maps --fit roi,matrix --dir /data/dataset1
    Perform roi and matrix analysis on the directory /data/dataset1 but only process scan1 and scan2
 xrf_maps --fit roi,matrix --dir /data/dataset1 --files scan1.mda,scan2.mda
+   Perform roi and matrix analysis on Scan_0001.h5 through Scan_0100.h5
+xrf_maps --fit roi,matrix --dir /data/dataset1 --files-prefix 'Scan_%4d.h5' --files-range 1:100
    Perform roi, matrix, and nnls  analysis on the directory /data/dataset1, use maps_standard.txt information for quantification
 xrf_maps --fit roi,matrix,nnls --quantify-with maps_standard.txt --dir /data/dataset1
 ```
