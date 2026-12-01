@@ -115,10 +115,11 @@ class XRF_Stream_Source():
     def _new_block(self, row, col):
         sb = px.StreamBlock(-1, row, col, self.height, self.width,
                             self.dataset_directory, self.dataset_name)
-        # init_fitting_blocks takes the ParamsOverride itself: the block keeps a
-        # bare pointer to its element dict, and a plain dict would not outlive
-        # the call. Passing the override also pins it to the block.
-        sb.init_fitting_blocks({px.FittingRoutines.ROI: self.fit_rout}, self.po)
+        # init_fitting_blocks wants the element dict (Mapping[str, Fit_Element_Map]),
+        # not the ParamsOverride. The block keeps a bare pointer to that dict, so it
+        # has to outlive the call: po.elements_to_fit is backed by the ParamsOverride,
+        # which we hold on self.po, so it stays alive as long as the block does.
+        sb.init_fitting_blocks({px.FittingRoutines.ROI: self.fit_rout}, self.po.elements_to_fit)
         # fitting_blocks is a std::unordered_map exposed through pybind11's
         # stl.h, so reading it builds a fresh dict of *copies* every time and
         # mutating that dict does not reach C++. Keep one dict per block and
