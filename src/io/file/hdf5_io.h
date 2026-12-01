@@ -157,7 +157,22 @@ int parse_str_val_to_int(std::string start_delim, std::string end_delim, std::st
         return -1;
     }
     std::string str_val = leftover.substr(0, find_idx);
-    return std::stoi(str_val.c_str());
+    try
+    {
+        size_t parsed = 0;
+        int value = std::stoi(str_val, &parsed);
+        if (parsed != str_val.size())
+        {
+            logW << "Invalid integer property value " << str_val << "\n";
+            return -1;
+        }
+        return value;
+    }
+    catch (const std::exception&)
+    {
+        logW << "Invalid integer property value " << str_val << "\n";
+        return -1;
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -255,6 +270,12 @@ public:
     {
         std::lock_guard<std::mutex> lock(_mutex);
 
+        if (spec_vol == nullptr || detector_num > 3)
+        {
+            logE << "Invalid spectra volume or detector number.\n";
+            return false;
+        }
+
         //_is_loaded = ERROR_LOADING;
         std::chrono::time_point<std::chrono::system_clock> start, end;
         start = std::chrono::system_clock::now();
@@ -350,7 +371,14 @@ public:
             count[i] = dims_in[i];
         }
 
-        buffer.resize(dims_in[0] * dims_in[2]); // spectra_size x cols
+        if (dims_in[0] == 0 || dims_in[1] == 0 || dims_in[2] == 0 ||
+            dims_in[0] > std::numeric_limits<size_t>::max() / dims_in[2])
+        {
+            _close_h5_objects(close_map);
+            logE << "Invalid or overflowing spectra dimensions.\n";
+            return false;
+        }
+        buffer.resize(static_cast<size_t>(dims_in[0] * dims_in[2])); // spectra_size x cols
         count_row[0] = dims_in[0];
         count_row[1] = dims_in[2];
 
@@ -380,7 +408,10 @@ public:
         T_real out_cnt = 1.0;
 
         offset_meta[0] = detector_num;
-        for (size_t row = 0; row < spec_vol->rows(); row++)
+        const size_t rows_to_read = std::min(spec_vol->rows(), static_cast<size_t>(dims_in[1]));
+        const size_t cols_to_read = std::min(spec_vol->cols(), static_cast<size_t>(dims_in[2]));
+        bool all_reads_ok = true;
+        for (size_t row = 0; row < rows_to_read; row++)
         {
             offset[1] = row;
             offset_meta[1] = row;
@@ -390,7 +421,7 @@ public:
 
             if (error > -1)
             {
-                for (size_t col = 0; col < spec_vol->cols(); col++)
+                for (size_t col = 0; col < cols_to_read; col++)
                 {
                     offset_meta[2] = col;
                     data_struct::Spectra<T_real>* spectra = &((*spec_vol)[row][col]);
@@ -413,7 +444,8 @@ public:
 
                     spectra->recalc_elapsed_livetime();
 
-                    for (size_t s = 0; s < count_row[0]; s++)
+                    const size_t samples_to_copy = std::min(spectra->size(), static_cast<size_t>(count_row[0]));
+                    for (size_t s = 0; s < samples_to_copy; s++)
                     {
                         (*spectra)[s] = buffer[(count_row[1] * s) + col];
                     }
@@ -425,6 +457,7 @@ public:
             else
             {
                 logE << "reading row " << row << "\n";
+                all_reads_ok = false;
             }
         }
 
@@ -436,7 +469,7 @@ public:
         //std::time_t end_time = std::chrono::system_clock::to_time_t(end);
 
         logI << "elapsed time: " << elapsed_seconds.count() << "s" << "\n";
-        return true;
+        return all_reads_ok;
 
     }
 
@@ -446,6 +479,18 @@ public:
     bool load_spectra_volume_with_callback(std::string path, const std::vector<size_t>& detector_num_arr, data_struct::IO_Callback_Func_Def<T_real> callback_func, void* user_data)
     {
         std::lock_guard<std::mutex> lock(_mutex);
+
+        if (detector_num_arr.empty() || !callback_func)
+        {
+            logE << "At least one detector and a callback are required.\n";
+            return false;
+        }
+        if (std::any_of(detector_num_arr.begin(), detector_num_arr.end(),
+                        [](size_t detector_num) { return detector_num > 3; }))
+        {
+            logE << "Detector number is out of range.\n";
+            return false;
+        }
 
         //_is_loaded = ERROR_LOADING;
         std::chrono::time_point<std::chrono::system_clock> start, end;
@@ -546,9 +591,28 @@ public:
             count[i] = dims_in[i];
         }
 
+        if (dims_in[0] == 0 || dims_in[1] == 0 || dims_in[2] == 0 ||
+            dims_in[0] > std::numeric_limits<size_t>::max() / dims_in[2])
+        {
+            _close_h5_objects(close_map);
+            logE << "Invalid or overflowing spectra dimensions.\n";
+            return false;
+        }
+
         for (size_t detector_num : detector_num_arr)
         {
-            detector_hid_map[detector_num].buffer.resize(dims_in[0] * dims_in[2]); // spectra_size x cols
+            const int detector_rank = H5Sget_simple_extent_ndims(detector_hid_map[detector_num].dataspace_id);
+            std::vector<hsize_t> detector_dims(3, 0);
+            if (detector_rank != 3 ||
+                H5Sget_simple_extent_dims(detector_hid_map[detector_num].dataspace_id,
+                                          detector_dims.data(), nullptr) < 0 ||
+                detector_dims != dims_in)
+            {
+                _close_h5_objects(close_map);
+                logE << "Detector datasets have inconsistent dimensions.\n";
+                return false;
+            }
+            detector_hid_map[detector_num].buffer.resize(static_cast<size_t>(dims_in[0] * dims_in[2]));
         }
         count_row[0] = dims_in[0];
         count_row[1] = dims_in[2];
@@ -572,18 +636,21 @@ public:
         T_real in_cnt = 1.0;
         T_real out_cnt = 1.0;
 
+        bool all_reads_ok = true;
         for (size_t row = 0; row < dims_in[1]; row++)
         {
             offset[1] = row;
             offset_meta[1] = row;
 
+            bool row_reads_ok = true;
             for (size_t detector_num : detector_num_arr)
             {
                 H5Sselect_hyperslab(detector_hid_map[detector_num].dataspace_id, H5S_SELECT_SET, offset.data(), nullptr, count.data(), nullptr);
                 error = _read_h5d<T_real>(detector_hid_map[detector_num].dset_id, memoryspace_id, detector_hid_map[detector_num].dataspace_id, H5P_DEFAULT, detector_hid_map[detector_num].buffer.data());
+                row_reads_ok = row_reads_ok && error >= 0;
             }
 
-            if (error > -1)
+            if (row_reads_ok)
             {
                 for (size_t col = 0; col < count_row[1]; col++)
                 {
@@ -622,6 +689,7 @@ public:
             else
             {
                 logE << "reading row " << row << "\n";
+                all_reads_ok = false;
             }
         }
 
@@ -636,7 +704,7 @@ public:
 
         logI << "elapsed time: " << elapsed_seconds.count() << "s" << "\n";
 
-        return true;
+        return all_reads_ok;
     }
 
     //-----------------------------------------------------------------------------
@@ -647,6 +715,12 @@ public:
         std::lock_guard<std::mutex> lock(_mutex);
         //TDOO: change to unique_lock so we can unlock and allow stream saver to be called
 
+
+        if (detector_num_arr.empty() || !callback_func)
+        {
+            logE << "At least one frame and a callback are required.\n";
+            return false;
+        }
 
         const std::string STR_BINCOUNT = "\"bincount\": \"";
         const std::string STR_WIDTH = "\"Width\": \"";
@@ -689,8 +763,12 @@ public:
         image_ds_id = H5Dget_space(image_id);
         close_map.push({ image_ds_id, H5O_DATASPACE });
 
-        error = H5Sget_simple_extent_dims(image_ds_id, &image_dims[0], nullptr);
-        if (error > -1)
+        const int image_rank = H5Sget_simple_extent_ndims(image_ds_id);
+        error = image_rank >= 2 && image_rank <= 3
+                    ? H5Sget_simple_extent_dims(image_ds_id, &image_dims[0], nullptr)
+                    : -1;
+        if (error > -1 && image_dims[0] <= static_cast<hsize_t>(std::numeric_limits<int>::max()) &&
+            image_dims[1] <= static_cast<hsize_t>(std::numeric_limits<int>::max()))
         {
             width = image_dims[0];
             height = image_dims[1];
@@ -729,16 +807,30 @@ public:
             close_map.push({ dataspace_frame_id, H5O_DATASPACE });
 
             hsize_t frame_dims[2] = { 0,0 };
-            error = H5Sget_simple_extent_dims(dataspace_frame_id, &frame_dims[0], nullptr);
+            const int frame_rank = H5Sget_simple_extent_ndims(dataspace_frame_id);
+            error = frame_rank == 2
+                        ? H5Sget_simple_extent_dims(dataspace_frame_id, &frame_dims[0], nullptr)
+                        : -1;
 
-            if (frame < frame_dims[0])
+            if (error >= 0 && frame_dims[1] == 1 && frame < frame_dims[0])
             {
                 std::vector<int> frames(frame_dims[0]);
                 //read frames
                 hid_t frame_memoryspace_id = H5Screate_simple(2, frame_dims, nullptr);
-                error = H5Dread(frame_id, H5T_NATIVE_INT, frame_memoryspace_id, dataspace_frame_id, H5P_DEFAULT, &frames[0]);
-                start_offset = frames[frame];
+                if (frame_memoryspace_id < 0)
+                {
+                    _close_h5_objects(close_map);
+                    return false;
+                }
                 close_map.push({ frame_memoryspace_id, H5O_DATASPACE });
+                error = H5Dread(frame_id, H5T_NATIVE_INT, frame_memoryspace_id, dataspace_frame_id, H5P_DEFAULT, frames.data());
+                if (error < 0 || frames[frame] < 0)
+                {
+                    _close_h5_objects(close_map);
+                    logE << "Could not read a valid frame offset.\n";
+                    return false;
+                }
+                start_offset = static_cast<hsize_t>(frames[frame]);
             }
             else
             {
@@ -751,20 +843,62 @@ public:
         dataspace_meta_id = H5Dget_space(meta_id);
         close_map.push({ dataspace_meta_id, H5O_DATASPACE });
 
-        char* acquisition[1];
         hid_t ftype = H5Dget_type(acqui_id);
         close_map.push({ ftype, H5O_DATATYPE });
-        hid_t type = H5Tget_native_type(ftype, H5T_DIR_ASCEND);
-        close_map.push({ type, H5O_DATATYPE });
-        error = H5Dread(acqui_id, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, acquisition);
+        if (ftype < 0 || H5Tget_class(ftype) != H5T_STRING ||
+            H5Sget_simple_extent_npoints(dataspace_acqui_id) != 1)
+        {
+            _close_h5_objects(close_map);
+            logE << "AcquisitionSettings must contain exactly one string.\n";
+            return false;
+        }
+
+        std::string str_acqui;
+        const htri_t is_variable_string = H5Tis_variable_str(ftype);
+        if (is_variable_string < 0)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        if (is_variable_string > 0)
+        {
+            char* acquisition = nullptr;
+            error = H5Dread(acqui_id, ftype, H5S_ALL, H5S_ALL, H5P_DEFAULT, &acquisition);
+            if (error < 0 || acquisition == nullptr)
+            {
+                _close_h5_objects(close_map);
+                return false;
+            }
+            str_acqui.assign(acquisition);
+            H5free_memory(acquisition);
+        }
+        else
+        {
+            const size_t acquisition_size = H5Tget_size(ftype);
+            if (acquisition_size == 0 || acquisition_size > 1024 * 1024)
+            {
+                _close_h5_objects(close_map);
+                logE << "AcquisitionSettings string is too large.\n";
+                return false;
+            }
+            std::vector<char> acquisition(acquisition_size + 1, '\0');
+            error = H5Dread(acqui_id, ftype, H5S_ALL, H5S_ALL, H5P_DEFAULT, acquisition.data());
+            if (error < 0)
+            {
+                _close_h5_objects(close_map);
+                return false;
+            }
+            auto string_end = std::find(acquisition.begin(), acquisition.begin() + acquisition_size, '\0');
+            str_acqui.assign(acquisition.begin(), string_end);
+        }
 
         //prase bincount/samples width and height
-        std::string str_acqui = std::string(acquisition[0]);
         int samples = parse_str_val_to_int<T_real>(STR_BINCOUNT, "\"", str_acqui);
         //int height = parse_str_val_to_int(STR_HEIGHT, "\"", str_acqui);; //wrong place, this data is incorrect
         //int width = parse_str_val_to_int(STR_WIDTH, "\"", str_acqui);; // need to read image size in from /Data/Image/...
 
-        if (samples < 0 || height < 0 || width < 0)
+        if (samples <= 0 || samples > static_cast<int>(std::numeric_limits<unsigned short>::max()) ||
+            height <= 0 || width <= 0)
         {
             logE << "Unknown spectra volume size Width: " << width << " Height: " << height << " Samples: " << samples << "\n";
             _close_h5_objects(close_map);
@@ -772,8 +906,14 @@ public:
         }
 
 
-        hsize_t rank;
-        rank = H5Sget_simple_extent_ndims(dataspace_id);
+        const int stream_rank = H5Sget_simple_extent_ndims(dataspace_id);
+        if (stream_rank != 2)
+        {
+            _close_h5_objects(close_map);
+            logE << "Spectrum stream dataset rank must be 2.\n";
+            return false;
+        }
+        const size_t rank = static_cast<size_t>(stream_rank);
         std::vector<unsigned short> buffer;
         std::vector<hsize_t> dims_in(rank);
         std::vector<hsize_t> offset(rank);
@@ -796,8 +936,17 @@ public:
         }
 
         hid_t dcpl_id = H5Dget_create_plist(dataset_id);
-        H5Pget_chunk(dcpl_id, rank, chunk_dims.data());
-        buffer.resize(chunk_dims[0]);
+        if (dcpl_id < 0 || H5Pget_layout(dcpl_id) != H5D_CHUNKED ||
+            H5Pget_chunk(dcpl_id, static_cast<int>(rank), chunk_dims.data()) < 0 ||
+            chunk_dims[0] == 0 || chunk_dims[1] != 1)
+        {
+            if (dcpl_id >= 0) H5Pclose(dcpl_id);
+            _close_h5_objects(close_map);
+            logE << "Unsupported spectrum stream chunk layout.\n";
+            return false;
+        }
+        close_map.push({ dcpl_id, H5O_PROPERTY });
+        buffer.resize(static_cast<size_t>(chunk_dims[0]));
 
         if (start_offset > count[0])
         {
@@ -805,7 +954,7 @@ public:
             start_offset = 0;
         }
 
-        memoryspace_id = H5Screate_simple(2, chunk_dims.data(), nullptr);
+        memoryspace_id = H5Screate_simple(static_cast<int>(rank), chunk_dims.data(), nullptr);
         close_map.push({ memoryspace_id, H5O_DATASPACE });
         H5Sselect_hyperslab(memoryspace_id, H5S_SELECT_SET, offset.data(), nullptr, chunk_dims.data(), nullptr);
 
@@ -853,8 +1002,7 @@ public:
                             col = 0;
                             row = 0;
                             frame_idx++;
-                            frame = detector_num_arr[frame_idx];
-                            if (frame_idx > detector_num_arr.size())
+                            if (frame_idx >= detector_num_arr.size())
                             {
 
                                 _close_h5_objects(close_map);
@@ -867,11 +1015,19 @@ public:
 
                                 return true;
                             }
+                            frame = detector_num_arr[frame_idx];
                         }
                         spectra = new data_struct::Spectra<T_real>(samples);
                     }
                     else
                     {
+                        if (buffer[j] >= static_cast<unsigned short>(samples))
+                        {
+                            delete spectra;
+                            _close_h5_objects(close_map);
+                            logE << "Spectrum stream channel is out of range.\n";
+                            return false;
+                        }
                         (*spectra)[buffer[j]] += 1.0;
                         incnt += 1.0;
                         outcnt += 1.0;
@@ -885,13 +1041,26 @@ public:
 
         }
 
-        chunk_dims[0] = read_leftover;
-        H5Sselect_hyperslab(dataspace_id, H5S_SELECT_SET, offset.data(), nullptr, chunk_dims.data(), nullptr);
-        //offset[0] = 0;
-        //H5Sselect_hyperslab(memoryspace_id, H5S_SELECT_SET, offset, nullptr, chunk_dims, nullptr);
-        error = H5Dread(dataset_id, H5T_NATIVE_USHORT, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer.data());
-        if (error > -1)
+        if (read_leftover > 0)
         {
+            chunk_dims[0] = read_leftover;
+            H5Sselect_hyperslab(dataspace_id, H5S_SELECT_SET, offset.data(), nullptr, chunk_dims.data(), nullptr);
+            hid_t tail_memoryspace_id = H5Screate_simple(static_cast<int>(rank), chunk_dims.data(), nullptr);
+            if (tail_memoryspace_id < 0)
+            {
+                delete spectra;
+                _close_h5_objects(close_map);
+                return false;
+            }
+            close_map.push({ tail_memoryspace_id, H5O_DATASPACE });
+            error = H5Dread(dataset_id, H5T_NATIVE_USHORT, tail_memoryspace_id, dataspace_id, H5P_DEFAULT, buffer.data());
+            if (error < 0)
+            {
+                delete spectra;
+                _close_h5_objects(close_map);
+                logE << "reading last chunk \n";
+                return false;
+            }
             for (hsize_t j = 0; j < read_leftover; j++)
             {
                 //check for delim to move to new spectra
@@ -915,14 +1084,20 @@ public:
                 }
                 else
                 {
+                    if (buffer[j] >= static_cast<unsigned short>(samples))
+                    {
+                        delete spectra;
+                        _close_h5_objects(close_map);
+                        logE << "Spectrum stream channel is out of range.\n";
+                        return false;
+                    }
                     (*spectra)[buffer[j]] += 1.0;
                 }
             }
         }
-        else
-        {
-            logE << "reading last chunk \n";
-        }
+
+        // No delimiter transferred ownership of the final partial spectrum.
+        delete spectra;
 
 
         _close_h5_objects(close_map);
@@ -1448,6 +1623,10 @@ public:
     template<typename T_real>
     bool load_spectra_vol_sec12(std::string path, size_t detector_num, data_struct::Spectra_Volume<T_real>* spec_vol,  data_struct::Scan_Info<T_real> &scan_info, [[maybe_unused]] bool logerr = true)
     {
+        if (spec_vol == nullptr)
+        {
+            return false;
+        }
         std::stack<std::pair<hid_t, H5_OBJECTS> > close_map;
         hid_t file_id = -1, xspres_grp_id = -1;
         hid_t pos_id = -1;
@@ -1487,6 +1666,12 @@ public:
                     logE << "Getting dataset rank for metadata/positions\n";
                     return false;
                 }
+                if (pos_dims_in[0] == 0 || pos_dims_in[1] < 2)
+                {
+                    _close_h5_objects(close_map);
+                    logE << "Position dataset must contain at least one point and two coordinates.\n";
+                    return false;
+                }
 
                 for (int i = 0; i < rank; i++)
                 {
@@ -1503,7 +1688,9 @@ public:
                 herr_t error = _read_h5d<T_real>(pos_id, memoryspace_meta_id, dataspace_id, H5P_DEFAULT, (void*)temp_read_in_x.data());
                 if (error < 0)
                 {
+                    _close_h5_objects(close_map);
                     logW<<"Error reading in x positions\n";
+                    return false;
                 }
 
                 pos_offset[1] = 1;
@@ -1511,10 +1698,13 @@ public:
                 error = _read_h5d<T_real>(pos_id, memoryspace_meta_id, dataspace_id, H5P_DEFAULT, (void*)temp_read_in_y.data());
                 if (error < 0)
                 {
+                    _close_h5_objects(close_map);
                     logW<<"Error reading in y positions\n";
+                    return false;
                 }
 
                 T_real start_val = temp_read_in_y[0];
+                scan_info.meta_info.requested_cols = pos_count[0];
                 for(unsigned int i=1; i< pos_count[0]; i++)
                 {
                     if( temp_read_in_y[i] != start_val)
@@ -1522,6 +1712,13 @@ public:
                         scan_info.meta_info.requested_cols = i;
                         break;
                     }
+                }
+                if (scan_info.meta_info.requested_cols == 0 ||
+                    pos_count[0] % scan_info.meta_info.requested_cols != 0)
+                {
+                    _close_h5_objects(close_map);
+                    logE << "Position count does not form a rectangular scan.\n";
+                    return false;
                 }
                 scan_info.meta_info.requested_rows = pos_count[0] / scan_info.meta_info.requested_cols;
                 scan_info.meta_info.x_axis.setZero(scan_info.meta_info.requested_rows, scan_info.meta_info.requested_cols);
@@ -1560,6 +1757,12 @@ public:
                     _close_h5_objects(close_map);
                     return false;
                 }
+                if (spec_row.empty() || spec_row.size() < pos_count[0] || spec_row[0].size() == 0)
+                {
+                    _close_h5_objects(close_map);
+                    logE << "Spectra and position counts are inconsistent.\n";
+                    return false;
+                }
     
                 // copy from line to vol depending on positions
                 spec_vol->resize_and_zero(scan_info.meta_info.requested_rows, scan_info.meta_info.requested_cols, spec_row[0].size());
@@ -1568,15 +1771,23 @@ public:
                 {
                     for(unsigned int x=0; x< scan_info.meta_info.requested_cols; x++)    
                     {
-                        unsigned int prop_x = pos_to_idx_hash[temp_read_in_x[i]];
+                        auto pos_itr = pos_to_idx_hash.find(temp_read_in_x[i]);
+                        if (pos_itr == pos_to_idx_hash.end())
+                        {
+                            _close_h5_objects(close_map);
+                            logE << "Encountered an unknown X position.\n";
+                            return false;
+                        }
+                        unsigned int prop_x = static_cast<unsigned int>(pos_itr->second);
 
                         for(const auto &sitr: scan_info.scaler_maps)
                         {
                             if(scalers_lines.contains(sitr.first) )
                             {
-                                for(int col = 0; col < sitr.second->values.cols(); col++)
+                                const auto& source_scaler = scalers_lines.at(sitr.first);
+                                if (source_scaler != nullptr && i < static_cast<unsigned int>(source_scaler->values.cols()))
                                 {
-                                    sitr.second->values(y, prop_x) = scalers_lines.at(sitr.first)->values(0, i);
+                                    sitr.second->values(y, prop_x) = source_scaler->values(0, i);
                                 }
                             }
                         }
@@ -1602,6 +1813,11 @@ public:
     template<typename T_real, typename T_real2>
     bool load_spectra_vol_polar_energy_scan(std::string path, std::string filename, size_t detector_num, data_struct::Spectra_Volume<T_real>* spec_vol,  data_struct::Scan_Info<T_real2> &scan_info, data_struct::Params_Override<T_real>* params_override,  bool logerr = true)
     {
+        if (spec_vol == nullptr || params_override == nullptr)
+        {
+            logE << "Polar scan loading requires output and override objects.\n";
+            return false;
+        }
         std::stack<std::pair<hid_t, H5_OBJECTS> > close_map;
         hid_t    file_id = -1,  dset_id = -1, space_id = -1;
         hid_t    pr1_order_id = -1, pr2_order_id = -1;
@@ -1794,11 +2010,27 @@ public:
             i0_space_id = H5Dget_space(i0_dset_id);
             close_map.push({ i0_space_id, H5O_DATASPACE });
 
-            err = H5Sget_simple_extent_dims(space_id, &dims3[0], nullptr);
-            if (err < 0)
+            const int spectra_rank = H5Sget_simple_extent_ndims(space_id);
+            err = spectra_rank == 3 ? H5Sget_simple_extent_dims(space_id, &dims3[0], nullptr) : -1;
+            if (err < 0 || dims3[0] == 0 || dims3[0] % 2 != 0 || dims3[2] == 0 ||
+                detector_num >= dims3[1])
             {
-                logE<< "Could not read spectra dims\n";
+                logE<< "Invalid polar spectra dimensions\n";
                 _close_h5_objects(close_map);
+                return false;
+            }
+
+            auto has_expected_points = [dims3](hid_t dataspace) {
+                return dataspace >= 0 &&
+                       H5Sget_simple_extent_npoints(dataspace) == static_cast<hssize_t>(dims3[0]);
+            };
+            if (!has_expected_points(dtf_space_id) || !has_expected_points(dtp_space_id) ||
+                !has_expected_points(energy_space_id) || !has_expected_points(i0_space_id) ||
+                (load_delta && (!has_expected_points(elt_space_id) || !has_expected_points(ert_space_id) ||
+                                !has_expected_points(icr_space_id) || !has_expected_points(ocr_space_id))))
+            {
+                _close_h5_objects(close_map);
+                logE << "Polar metadata dimensions do not match spectra.\n";
                 return false;
             }
 
@@ -1814,35 +2046,32 @@ public:
 
             if (_open_h5_object(title_id, H5O_DATASET, close_map, str_title_path, file_id, false, false))   
             {
-                char* tmp_char_arr[255] = { nullptr };
-                err = H5Dread(title_id, tid1, H5S_ALL, H5S_ALL, H5P_DEFAULT, (void*)tmp_char_arr);
-                if (err == 0)
+                hid_t title_space = H5Dget_space(title_id);
+                if (title_space >= 0) close_map.push({ title_space, H5O_DATASPACE });
+                char* title_value = nullptr;
+                err = title_space >= 0 && H5Sget_simple_extent_npoints(title_space) == 1
+                          ? H5Dread(title_id, tid1, H5S_ALL, H5S_ALL, H5P_DEFAULT, &title_value)
+                          : -1;
+                if (err == 0 && title_value != nullptr)
                 {
-                    scan_info.meta_info.name = std::string(*tmp_char_arr);
+                    scan_info.meta_info.name = title_value;
                 }
-                // tid1 is H5T_VARIABLE: HDF5 allocated these strings with its own
-                // allocator, so they must be released with H5free_memory (NULL is a no-op).
-                for (int fi = 0; fi < 255; fi++)
-                {
-                    H5free_memory(tmp_char_arr[fi]);
-                }
+                H5free_memory(title_value);
             }
 
             if (_open_h5_object(start_time_id, H5O_DATASET, close_map, str_start_time_path,  file_id, false, false))
             {
-                char* tmp_char_arr[255] = { nullptr };
-                err = H5Dread(start_time_id, tid1, H5S_ALL, H5S_ALL, H5P_DEFAULT, (void*)tmp_char_arr);
-
-                if (err == 0)
+                hid_t start_time_space = H5Dget_space(start_time_id);
+                if (start_time_space >= 0) close_map.push({ start_time_space, H5O_DATASPACE });
+                char* start_time_value = nullptr;
+                err = start_time_space >= 0 && H5Sget_simple_extent_npoints(start_time_space) == 1
+                          ? H5Dread(start_time_id, tid1, H5S_ALL, H5S_ALL, H5P_DEFAULT, &start_time_value)
+                          : -1;
+                if (err == 0 && start_time_value != nullptr)
                 {
-                    scan_info.meta_info.scan_time_stamp = std::string(*tmp_char_arr);
+                    scan_info.meta_info.scan_time_stamp = start_time_value;
                 }
-                // tid1 is H5T_VARIABLE: HDF5 allocated these strings with its own
-                // allocator, so they must be released with H5free_memory (NULL is a no-op).
-                for (int fi = 0; fi < 255; fi++)
-                {
-                    H5free_memory(tmp_char_arr[fi]);
-                }
+                H5free_memory(start_time_value);
             }
             
             H5Tclose(tid1);
@@ -1959,7 +2188,7 @@ public:
 
             int scaler_idx = 0;
             int scaler_cntr = 0;
-            int scaler_inc = params_override->polarity_pattern.size();
+            int scaler_inc = static_cast<int>(params_override->polarity_pattern.size());
             for(size_t i = 0; i < dims3[0]; i++)
             {
                 offset3[0] = i;
@@ -2029,11 +2258,19 @@ public:
                     }
                 }
 
+                if (polarity < 0 || polarity >= static_cast<int>(scan_info.meta_info.requested_rows) ||
+                    idx < 0 || idx >= static_cast<int>(scan_info.meta_info.requested_cols))
+                {
+                    _close_h5_objects(close_map);
+                    logE << "Polarization pattern exceeds the allocated output dimensions.\n";
+                    return false;
+                }
+
                 err = _read_h5d<T_real>(dset_id, memoryspace_id, space_id, H5P_DEFAULT, &(*spec_vol)[polarity][idx][0]);
                 if(err < 0)
                 {
                     logE<< "Could not read spectra data at "<<i<<". Setting this to all 0's\n";
-                    (*spec_vol)[idx][polarity].setZero();
+                    (*spec_vol)[polarity][idx].setZero();
                 }
                 (*spec_vol)[polarity][idx].elapsed_livetime(elt_array[i]);
                 (*spec_vol)[polarity][idx].elapsed_realtime(ert_array[i]);
@@ -2134,6 +2371,11 @@ public:
     {
         std::lock_guard<std::mutex> lock(_mutex);
 
+        if (spec_vol == nullptr)
+        {
+            return false;
+        }
+
         std::stack<std::pair<hid_t, H5_OBJECTS> > close_map;
         hid_t    file_id, root_grp_id, fluo_grp_id, title_id, scanDim1_id, scanDim2_id, start_time_id;
         char root_group_name[2048] = { 0 };
@@ -2141,7 +2383,12 @@ public:
         if (false == _open_h5_object(file_id, H5O_FILE, close_map, path, -1))
             return false;
 
-        H5Gget_objname_by_idx(file_id, 0, &root_group_name[0], 2047);
+        const ssize_t root_name_length = H5Gget_objname_by_idx(file_id, 0, &root_group_name[0], 2047);
+        if (root_name_length < 0 || root_name_length >= 2047)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
 
         if (false == _open_h5_object(root_grp_id, H5O_GROUP, close_map, root_group_name, file_id))
             return false;
@@ -2161,39 +2408,74 @@ public:
         if (false == _open_h5_object(start_time_id, H5O_DATASET, close_map, "start_time", root_grp_id))
             return false;
         
-        char tmp_name[256] = { 0 };
-        hid_t ftype = H5Dget_type(title_id);
-        close_map.push({ ftype, H5O_DATATYPE });
-        hid_t type = H5Tget_native_type(ftype, H5T_DIR_ASCEND);
-        close_map.push({ type, H5O_DATATYPE });
-        herr_t error = H5Dread(title_id, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, (void*)&tmp_name[0]);
+        auto read_scalar_string = [&](hid_t dataset, std::string& value) {
+            hid_t string_space = H5Dget_space(dataset);
+            hid_t string_type = H5Dget_type(dataset);
+            if (string_space < 0 || string_type < 0)
+            {
+                if (string_space >= 0) H5Sclose(string_space);
+                if (string_type >= 0) H5Tclose(string_type);
+                return false;
+            }
+            bool ok = H5Tget_class(string_type) == H5T_STRING &&
+                      H5Sget_simple_extent_npoints(string_space) == 1;
+            if (ok && H5Tis_variable_str(string_type) > 0)
+            {
+                char* text = nullptr;
+                ok = H5Dread(dataset, string_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, &text) >= 0 && text != nullptr;
+                if (ok) value.assign(text);
+                H5free_memory(text);
+            }
+            else if (ok)
+            {
+                const size_t size = H5Tget_size(string_type);
+                ok = size > 0 && size <= 1024 * 1024;
+                if (ok)
+                {
+                    std::vector<char> text(size + 1, '\0');
+                    ok = H5Dread(dataset, string_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, text.data()) >= 0;
+                    if (ok)
+                    {
+                        auto text_end = std::find(text.begin(), text.begin() + size, '\0');
+                        value.assign(text.begin(), text_end);
+                    }
+                }
+            }
+            H5Tclose(string_type);
+            H5Sclose(string_space);
+            return ok;
+        };
 
-        if (error == 0)
+        if (!read_scalar_string(title_id, title))
         {
-            title = std::string(tmp_name);
+            _close_h5_objects(close_map);
+            return false;
         }
-
-        char tmp_time[256] = { 0 };
-        hid_t ftype2 = H5Dget_type(start_time_id);
-        close_map.push({ ftype2, H5O_DATATYPE });
-        hid_t type2 = H5Tget_native_type(ftype2, H5T_DIR_ASCEND);
-        close_map.push({ type2, H5O_DATATYPE });
-        error = H5Dread(start_time_id, type2, H5S_ALL, H5S_ALL, H5P_DEFAULT, (void*)&tmp_time[0]);
-
-        if (error == 0)
+        if (!read_scalar_string(start_time_id, scan_info_edf.meta_info.scan_time_stamp))
         {
-            scan_info_edf.meta_info.scan_time_stamp = std::string(tmp_time);
-        }
-        else
-        {
-            scan_info_edf.meta_info.scan_time_stamp = "";
+            scan_info_edf.meta_info.scan_time_stamp.clear();
         }
 
         int rows = 0;
         int cols = 0;
 
-        error = H5Dread(scanDim1_id, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, &cols);
-        error = H5Dread(scanDim2_id, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, &rows);
+        hid_t cols_space = H5Dget_space(scanDim1_id);
+        hid_t rows_space = H5Dget_space(scanDim2_id);
+        const bool scalar_dims = cols_space >= 0 && rows_space >= 0 &&
+                                 H5Sget_simple_extent_npoints(cols_space) == 1 &&
+                                 H5Sget_simple_extent_npoints(rows_space) == 1;
+        if (cols_space >= 0) H5Sclose(cols_space);
+        if (rows_space >= 0) H5Sclose(rows_space);
+        herr_t error = scalar_dims
+                           ? H5Dread(scanDim1_id, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, &cols)
+                           : -1;
+        if (error >= 0)
+            error = H5Dread(scanDim2_id, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, &rows);
+        if (error < 0 || rows <= 0 || cols <= 0)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
 
 
         scan_info_edf.meta_info.x_axis.setZero(rows, cols);
@@ -2213,6 +2495,11 @@ public:
     bool load_spectra_volume_emd(std::string path, size_t frame_num, data_struct::Spectra_Volume<T_real> *spec_vol, bool logerr = true)
     {
         std::lock_guard<std::mutex> lock(_mutex);
+
+        if (spec_vol == nullptr)
+        {
+            return false;
+        }
 
         const std::string STR_BINCOUNT = "\"bincount\": \"";
         const std::string STR_WIDTH = "\"Width\": \"";
@@ -2255,8 +2542,13 @@ public:
         image_ds_id = H5Dget_space(image_id);
         close_map.push({ image_ds_id, H5O_DATASPACE });
 
-        error = H5Sget_simple_extent_dims(image_ds_id, &image_dims[0], nullptr);
-        if (error > -1)
+        const int image_rank = H5Sget_simple_extent_ndims(image_ds_id);
+        error = image_rank >= 2 && image_rank <= 3
+                    ? H5Sget_simple_extent_dims(image_ds_id, &image_dims[0], nullptr)
+                    : -1;
+        if (error > -1 && image_dims[0] > 0 && image_dims[1] > 0 &&
+            image_dims[0] <= static_cast<hsize_t>(std::numeric_limits<int>::max()) &&
+            image_dims[1] <= static_cast<hsize_t>(std::numeric_limits<int>::max()))
         {
             width = image_dims[0];
             height = image_dims[1];
@@ -2297,16 +2589,29 @@ public:
             close_map.push({ dataspace_frame_id, H5O_DATASPACE });
 
             hsize_t frame_dims[2] = { 0,0 };
-            error = H5Sget_simple_extent_dims(dataspace_frame_id, &frame_dims[0], nullptr);
+            const int frame_rank = H5Sget_simple_extent_ndims(dataspace_frame_id);
+            error = frame_rank == 2
+                        ? H5Sget_simple_extent_dims(dataspace_frame_id, &frame_dims[0], nullptr)
+                        : -1;
 
-            if (frame_num < frame_dims[0])
+            if (error >= 0 && frame_dims[1] == 1 && frame_num < frame_dims[0])
             {
                 std::vector<int> frames(frame_dims[0]);
                 //read frames
                 hid_t frame_memoryspace_id = H5Screate_simple(2, frame_dims, nullptr);
-                error = H5Dread(frame_id, H5T_NATIVE_INT, frame_memoryspace_id, dataspace_frame_id, H5P_DEFAULT, &frames[0]);
-                start_offset = frames[frame_num];
+                if (frame_memoryspace_id < 0)
+                {
+                    _close_h5_objects(close_map);
+                    return false;
+                }
                 close_map.push({ frame_memoryspace_id, H5O_DATASPACE });
+                error = H5Dread(frame_id, H5T_NATIVE_INT, frame_memoryspace_id, dataspace_frame_id, H5P_DEFAULT, frames.data());
+                if (error < 0 || frames[frame_num] < 0)
+                {
+                    _close_h5_objects(close_map);
+                    return false;
+                }
+                start_offset = static_cast<hsize_t>(frames[frame_num]);
             }
             else
             {
@@ -2319,18 +2624,57 @@ public:
         dataspace_meta_id = H5Dget_space(meta_id);
         close_map.push({ dataspace_meta_id, H5O_DATASPACE });
 
-        char* acquisition[1];
         hid_t ftype = H5Dget_type(acqui_id);
         close_map.push({ ftype, H5O_DATATYPE });
-        hid_t type = H5Tget_native_type(ftype, H5T_DIR_ASCEND);
-        close_map.push({ type, H5O_DATATYPE });
-        error = H5Dread(acqui_id, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, acquisition);
+        if (ftype < 0 || H5Tget_class(ftype) != H5T_STRING ||
+            H5Sget_simple_extent_npoints(dataspace_acqui_id) != 1)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        std::string str_acqui;
+        const htri_t is_variable_string = H5Tis_variable_str(ftype);
+        if (is_variable_string < 0)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        if (is_variable_string > 0)
+        {
+            char* acquisition = nullptr;
+            error = H5Dread(acqui_id, ftype, H5S_ALL, H5S_ALL, H5P_DEFAULT, &acquisition);
+            if (error < 0 || acquisition == nullptr)
+            {
+                _close_h5_objects(close_map);
+                return false;
+            }
+            str_acqui.assign(acquisition);
+            H5free_memory(acquisition);
+        }
+        else
+        {
+            const size_t acquisition_size = H5Tget_size(ftype);
+            if (acquisition_size == 0 || acquisition_size > 1024 * 1024)
+            {
+                _close_h5_objects(close_map);
+                return false;
+            }
+            std::vector<char> acquisition(acquisition_size + 1, '\0');
+            error = H5Dread(acqui_id, ftype, H5S_ALL, H5S_ALL, H5P_DEFAULT, acquisition.data());
+            if (error < 0)
+            {
+                _close_h5_objects(close_map);
+                return false;
+            }
+            auto string_end = std::find(acquisition.begin(), acquisition.begin() + acquisition_size, '\0');
+            str_acqui.assign(acquisition.begin(), string_end);
+        }
 
         //prase bincount/samples width and height
-        std::string str_acqui = std::string(acquisition[0]);
         int samples = parse_str_val_to_int<T_real>(STR_BINCOUNT, "\"", str_acqui);
 
-        if (samples < 0 || height < 0 || width < 0)
+        if (samples <= 0 || samples > static_cast<int>(std::numeric_limits<unsigned short>::max()) ||
+            height <= 0 || width <= 0)
         {
             logE << "Unknown spectra volume size Width: " << width << " Height: " << height << " Samples: " << samples << "\n";
             _close_h5_objects(close_map);
@@ -2339,8 +2683,13 @@ public:
 
         spec_vol->resize_and_zero(height, width, samples);
 
-        hsize_t rank;
-        rank = H5Sget_simple_extent_ndims(dataspace_id);
+        const int stream_rank = H5Sget_simple_extent_ndims(dataspace_id);
+        if (stream_rank != 2)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        const size_t rank = static_cast<size_t>(stream_rank);
         std::vector<unsigned short> buffer;
         std::vector<hsize_t> dims_in(rank);
         std::vector<hsize_t> offset(rank);
@@ -2361,8 +2710,16 @@ public:
         }
 
         hid_t dcpl_id = H5Dget_create_plist(dataset_id);
-        error = H5Pget_chunk(dcpl_id, rank, chunk_dims.data());
-        buffer.resize(chunk_dims[0]);
+        if (dcpl_id < 0 || H5Pget_layout(dcpl_id) != H5D_CHUNKED ||
+            H5Pget_chunk(dcpl_id, static_cast<int>(rank), chunk_dims.data()) < 0 ||
+            chunk_dims[0] == 0 || chunk_dims[1] != 1)
+        {
+            if (dcpl_id >= 0) H5Pclose(dcpl_id);
+            _close_h5_objects(close_map);
+            return false;
+        }
+        close_map.push({ dcpl_id, H5O_PROPERTY });
+        buffer.resize(static_cast<size_t>(chunk_dims[0]));
 
         if (start_offset > count[0])
         {
@@ -2428,6 +2785,12 @@ public:
                     }
                     else
                     {
+                        if (buffer[j] >= static_cast<unsigned short>(samples))
+                        {
+                            _close_h5_objects(close_map);
+                            logE << "Spectrum stream channel is out of range.\n";
+                            return false;
+                        }
                         (*spectra)[buffer[j]] += 1.0;
                         incnt += 1.0;
                         outcnt += 1.0;
@@ -2441,13 +2804,23 @@ public:
 
         }
 
-        chunk_dims[0] = read_leftover;
-        H5Sselect_hyperslab(dataspace_id, H5S_SELECT_SET, offset.data(), nullptr, chunk_dims.data(), nullptr);
-        //offset[0] = 0;
-        //H5Sselect_hyperslab(memoryspace_id, H5S_SELECT_SET, offset, nullptr, chunk_dims, nullptr);
-        error = H5Dread(dataset_id, H5T_NATIVE_USHORT, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer.data());
-        if (error > -1)
+        if (read_leftover > 0)
         {
+            chunk_dims[0] = read_leftover;
+            H5Sselect_hyperslab(dataspace_id, H5S_SELECT_SET, offset.data(), nullptr, chunk_dims.data(), nullptr);
+            hid_t tail_memoryspace_id = H5Screate_simple(static_cast<int>(rank), chunk_dims.data(), nullptr);
+            if (tail_memoryspace_id < 0)
+            {
+                _close_h5_objects(close_map);
+                return false;
+            }
+            close_map.push({ tail_memoryspace_id, H5O_DATASPACE });
+            error = H5Dread(dataset_id, H5T_NATIVE_USHORT, tail_memoryspace_id, dataspace_id, H5P_DEFAULT, buffer.data());
+            if (error < 0)
+            {
+                _close_h5_objects(close_map);
+                return false;
+            }
             for (hsize_t j = 0; j < read_leftover; j++)
             {
                 //check for delim to move to new spectra
@@ -2462,20 +2835,22 @@ public:
                     }
                     if (row >= height)
                     {
-                        col = 0;
-                        row = 0;
+                        _close_h5_objects(close_map);
+                        return true;
                     }
                     spectra = &((*spec_vol)[row][col]);
                 }
                 else
                 {
+                    if (buffer[j] >= static_cast<unsigned short>(samples))
+                    {
+                        _close_h5_objects(close_map);
+                        logE << "Spectrum stream channel is out of range.\n";
+                        return false;
+                    }
                     (*spectra)[buffer[j]] += 1.0;
                 }
             }
-        }
-        else
-        {
-            logE << "reading last chunk \n";
         }
 
 
@@ -2496,7 +2871,7 @@ public:
     {
         std::stack<std::pair<hid_t, H5_OBJECTS> > close_map;
         hid_t  dset_id = -1, dataspace_id = -1;
-        if (false == _open_h5_object(dset_id, H5O_GROUP, close_map, "/entry/data/data", file_id, false, false))
+        if (false == _open_h5_object(dset_id, H5O_DATASET, close_map, "/entry/data/data", file_id, false, false))
         {
             if (false == _open_h5_object(dset_id, H5O_DATASET, close_map, "/data/data", file_id, false, false))
             {
@@ -2529,7 +2904,12 @@ public:
             logE << "Could not get dataset rank \n";
             return false;
         }
-        out_num_cols = dims_in[0];
+        if (dims_in[0] > static_cast<hsize_t>(std::numeric_limits<int>::max()))
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        out_num_cols = static_cast<int>(dims_in[0]);
 
 
         _close_h5_objects(close_map);
@@ -2571,6 +2951,10 @@ public:
     template<typename T_real>
     bool _load_spectra_line_xspress3(hid_t file_id, size_t detector_num, data_struct::Spectra_Line<T_real>* spec_row, std::unordered_map<std::string, std::shared_ptr<Scaler_Map<T_real>>> &scaler_array )
     {
+        if (spec_row == nullptr)
+        {
+            return false;
+        }
         std::stack<std::pair<hid_t, H5_OBJECTS> > close_map;
         hid_t  dset_id = -1, dataspace_id = -1, maps_grp_id = -1, scaler_grp_id = -1, scaler2_grp_id = -1, memoryspace_id = -1, memoryspace_meta_id = -1;
         hid_t dset_lt_id = -1, dset_rt_id = -1, dset_outcnt_id = -1;
@@ -2779,13 +3163,21 @@ public:
             count[i] = dims_in[i];
         }
 
-        buffer.resize(dims_in[0] * dims_in[2]); // cols x spectra_size
+        if (dims_in[0] == 0 || dims_in[2] == 0 || detector_num >= dims_in[1] ||
+            dims_in[0] > std::numeric_limits<size_t>::max() / dims_in[2])
+        {
+            _close_h5_objects(close_map);
+            logE << "Invalid Xspress3 dataset dimensions or detector index.\n";
+            return false;
+        }
+        buffer.resize(static_cast<size_t>(dims_in[0] * dims_in[2])); // cols x spectra_size
         count_row[0] = dims_in[0];
         count_row[1] = 1;
         count_row[2] = dims_in[2];
 
-        size_t greater_cols = std::max(spec_row->size(), (size_t)dims_in[0]);
-        size_t greater_channels = std::max(spec_row[0].size(), (size_t)dims_in[2]);
+        size_t greater_cols = std::max(spec_row->size(), static_cast<size_t>(dims_in[0]));
+        const size_t existing_channels = spec_row->size() == 0 ? 0 : (*spec_row)[0].size();
+        size_t greater_channels = std::max(existing_channels, static_cast<size_t>(dims_in[2]));
 
         array_counter->values.resize(1, dims_in[0]);
         reset_ticks->values.resize(1, dims_in[0]);
@@ -2797,7 +3189,7 @@ public:
         deadtime_fact->values.resize(1, dims_in[0]);
         pileups->values.resize(1, dims_in[0]);
 
-        if (spec_row->size() < dims_in[0] || spec_row[0].size() < dims_in[2])
+        if (spec_row->size() < dims_in[0] || existing_channels < dims_in[2])
         {
             spec_row->resize_and_zero(greater_cols, greater_channels);
         }
@@ -2918,7 +3310,7 @@ public:
 
                 if ( dsp_win0_id != -1)
                 {
-                    H5Sselect_hyperslab(dset_win0_id, H5S_SELECT_SET, offset_meta, nullptr, count_meta, nullptr);
+                    H5Sselect_hyperslab(dsp_win0_id, H5S_SELECT_SET, offset_meta, nullptr, count_meta, nullptr);
                     error = _read_h5d<T_real>(dset_win0_id, memoryspace_meta_id, dsp_win0_id, H5P_DEFAULT, &tmp_val);
                     if (error == 0)
                     {
@@ -2985,15 +3377,21 @@ public:
             }
         }
 
-        scaler_array.try_emplace(array_counter->name, array_counter);
-        scaler_array.try_emplace(reset_ticks->name, reset_ticks);
-        scaler_array.try_emplace(reset_counts->name, reset_counts);
-        scaler_array.try_emplace(event_width->name, event_width);
-        scaler_array.try_emplace(window0->name, window0);
-        scaler_array.try_emplace(window1->name, window1);
-        scaler_array.try_emplace(deadtime_perc->name, deadtime_perc);
-        scaler_array.try_emplace(deadtime_fact->name, deadtime_fact);
-        scaler_array.try_emplace(pileups->name, pileups);
+        else
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+
+        scaler_array[array_counter->name] = array_counter;
+        scaler_array[reset_ticks->name] = reset_ticks;
+        scaler_array[reset_counts->name] = reset_counts;
+        scaler_array[event_width->name] = event_width;
+        scaler_array[window0->name] = window0;
+        scaler_array[window1->name] = window1;
+        scaler_array[deadtime_perc->name] = deadtime_perc;
+        scaler_array[deadtime_fact->name] = deadtime_fact;
+        scaler_array[pileups->name] = pileups;
 
 
         _close_h5_objects(close_map);
@@ -3007,6 +3405,12 @@ public:
     bool load_spectra_volume_xspress3(std::string path, size_t detector_num, data_struct::Spectra_Volume<T_real>* spec_vol)
     {
         std::lock_guard<std::mutex> lock(_mutex);
+
+        if (spec_vol == nullptr || spec_vol->rows() == 0 || spec_vol->cols() == 0)
+        {
+            logE << "A non-empty output volume is required for Xspress3 data.\n";
+            return false;
+        }
 
         //_is_loaded = ERROR_LOADING;
         std::chrono::time_point<std::chrono::system_clock> start, end;
@@ -3126,6 +3530,14 @@ public:
             logE << "Could not get dataset rank for MAPS_RAW/" << detector_path << "\n";
             return false;
         }
+        if (dims_in[2] == 0 || detector_num >= dims_in[1] ||
+            spec_vol->rows() > std::numeric_limits<size_t>::max() / spec_vol->cols() ||
+            spec_vol->rows() * spec_vol->cols() > dims_in[0])
+        {
+            _close_h5_objects(close_map);
+            logE << "Output volume or detector does not fit the Xspress3 dataset.\n";
+            return false;
+        }
 
         for (int i = 0; i < rank; i++)
         {
@@ -3164,6 +3576,7 @@ public:
 
         offset_row[1] = detector_num;
         
+        bool all_reads_ok = true;
         for (size_t col = 0; col < spec_vol->cols(); col++)
         {
             for (size_t row = 0; row < spec_vol->rows(); row++)
@@ -3225,6 +3638,7 @@ public:
                 else
                 {
                     logE<<" Could not read row "<< row <<" col "<<col<<" \n";
+                    all_reads_ok = false;
                 }
             }
         }
@@ -3237,7 +3651,7 @@ public:
         //std::time_t end_time = std::chrono::system_clock::to_time_t(end);
 
         logI << "elapsed time: " << elapsed_seconds.count() << "s" << "\n";
-        return true;
+        return all_reads_ok;
     }
 
 
@@ -3248,6 +3662,12 @@ public:
     {
         std::lock_guard<std::mutex> lock(_mutex);
 
+        if (spec_vol == nullptr)
+        {
+            logE << "Null spectra volume passed while loading " << path << "\n";
+            return false;
+        }
+
         //_is_loaded = ERROR_LOADING;
         std::chrono::time_point<std::chrono::system_clock> start, end;
         start = std::chrono::system_clock::now();
@@ -3257,7 +3677,7 @@ public:
         std::stack<std::pair<hid_t, H5_OBJECTS> > close_map;
         if (log_error)
         {
-            if (detector_num == -1)
+            if (detector_num == std::numeric_limits<size_t>::max())
             {
                 logI << path << "\n";
             }
@@ -3270,9 +3690,9 @@ public:
         //hid_t    dset_xpos_id, dset_ypos_id, dataspace_xpos_id, dataspace_ypos_id;
         hid_t    dataspace_detectors_id = -1;
         hid_t    attr_detector_names_id, attr_timebase_id = -1;
-        hid_t   elt_id = -1;
-        hid_t   incnt_id = -1;
-        hid_t   outcnt_id = -1;
+        hid_t   elt_id = -1, elt_space_id = -1;
+        hid_t   incnt_id = -1, incnt_space_id = -1;
+        hid_t   outcnt_id = -1, outcnt_space_id = -1;
 
         herr_t   error;
         std::string detector_path;
@@ -3335,8 +3755,12 @@ public:
             for (hsize_t i = 0; i < nobj; i++)
             {
                 char str_grp_name[2048] = { 0 };
-                hsize_t len = H5Gget_objname_by_idx(dset_detectors_id, i, str_grp_name, 2048);
-                std::string scaler_name = std::string(str_grp_name, len);
+                const ssize_t len = H5Gget_objname_by_idx(dset_detectors_id, i, str_grp_name, sizeof(str_grp_name));
+                if (len < 0)
+                {
+                    continue;
+                }
+                std::string scaler_name(str_grp_name, std::min<size_t>(static_cast<size_t>(len), sizeof(str_grp_name) - 1));
 
                 if (scaler_name == elt_str)
                 {
@@ -3359,6 +3783,22 @@ public:
                         outcnt_id = -1;
                     }
                 }
+            }
+
+            if (elt_id >= 0)
+            {
+                elt_space_id = H5Dget_space(elt_id);
+                if (elt_space_id >= 0) close_map.push({ elt_space_id, H5O_DATASPACE });
+            }
+            if (incnt_id >= 0)
+            {
+                incnt_space_id = H5Dget_space(incnt_id);
+                if (incnt_space_id >= 0) close_map.push({ incnt_space_id, H5O_DATASPACE });
+            }
+            if (outcnt_id >= 0)
+            {
+                outcnt_space_id = H5Dget_space(outcnt_id);
+                if (outcnt_space_id >= 0) close_map.push({ outcnt_space_id, H5O_DATASPACE });
             }
         }
         else
@@ -3415,7 +3855,13 @@ public:
 
 
         //chunking is 1 x col x samples
-        buffer.resize(dims_in[1] * dims_in[2]); //  cols x spectra_size
+        if (dims_in[0] == 0 || dims_in[1] == 0 || dims_in[2] == 0 ||
+            dims_in[1] > std::numeric_limits<size_t>::max() / dims_in[2])
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        buffer.resize(static_cast<size_t>(dims_in[1] * dims_in[2])); // cols x spectra_size
         count_row[0] = dims_in[1];
         count_row[1] = dims_in[2];
 
@@ -3423,12 +3869,6 @@ public:
         //    size_t greater_rows = std::max(spec_vol->rows() , dims_in[1]);
         //    size_t greater_cols = std::max(spec_vol->cols() , dims_in[2]);
         //    size_t greater_channels = std::max(spec_vol->samples_size() , dims_in[0]);
-        if (dims_in[0] == 0 && dims_in[1] == 0 && dims_in[2] == 0)
-        {
-            _close_h5_objects(close_map);
-            return false;
-        }
-
         if (spec_vol->rows() < dims_in[0] || spec_vol->cols() < dims_in[1] || spec_vol->samples_size() < dims_in[2])
         {
             spec_vol->resize_and_zero(dims_in[0], dims_in[1], dims_in[2]);
@@ -3437,8 +3877,18 @@ public:
         if (false == confocal_ver_2020)
         {
             int det_rank = H5Sget_simple_extent_ndims(dataspace_detectors_id);
+            if (det_rank != 3 || attr_detector_names_id < 0)
+            {
+                _close_h5_objects(close_map);
+                return false;
+            }
             std::vector<hsize_t> det_dims_in(det_rank);
-            H5Sget_simple_extent_dims(dataspace_detectors_id, &det_dims_in[0], nullptr);
+            if (H5Sget_simple_extent_dims(dataspace_detectors_id, det_dims_in.data(), nullptr) < 0 ||
+                det_dims_in[2] > 256)
+            {
+                _close_h5_objects(close_map);
+                return false;
+            }
 
             hid_t ftype = H5Aget_type(attr_detector_names_id);
             hid_t type = H5Tget_native_type(ftype, H5T_DIR_ASCEND);
@@ -3448,10 +3898,14 @@ public:
                 //generate lookup map
                 for (size_t z = 0; z < det_dims_in[2]; z++)
                 {
-                    detector_lookup[std::string(detector_names[z])] = (int)z;
-                    //free(detector_names[z]);
+                    if (detector_names[z] != nullptr)
+                    {
+                        detector_lookup.emplace(std::string(detector_names[z]), static_cast<int>(z));
+                    }
                 }
             }
+            H5Tclose(type);
+            H5Tclose(ftype);
         }
 
 
@@ -3487,6 +3941,7 @@ public:
         T_real out_cnt = 1.0;
 
 
+        bool all_reads_ok = true;
         for (size_t row = 0; row < dims_in[0]; row++)
         {
             offset[0] = row;
@@ -3509,40 +3964,57 @@ public:
                     {
                         offset2[0] = row;
                         offset2[1] = col;
-                        H5Sselect_hyperslab(memoryspace_id2, H5S_SELECT_SET, offset2, nullptr, count2, nullptr);
-                        if (elt_id > -1)
+                        if (elt_space_id > -1)
                         {
-                            error = _read_h5d<T_real>(elt_id, memoryspace_id2, memoryspace_id2, H5P_DEFAULT, &live_time);
-                            el_time = live_time / time_base;
-                            spectra->elapsed_livetime(el_time);
+                            if (H5Sselect_hyperslab(elt_space_id, H5S_SELECT_SET, offset2, nullptr, count2, nullptr) >= 0 &&
+                                _read_h5d<T_real>(elt_id, memoryspace_id2, elt_space_id, H5P_DEFAULT, &live_time) >= 0)
+                            {
+                                el_time = live_time / time_base;
+                                spectra->elapsed_livetime(el_time);
+                            }
+                            else all_reads_ok = false;
                         }
-                        if (incnt_id > -1)
+                        if (incnt_space_id > -1)
                         {
-                            error = _read_h5d<T_real>(incnt_id, memoryspace_id2, memoryspace_id2, H5P_DEFAULT, &in_cnt);
-                            in_cnt *= 1000.0;
-                            spectra->input_counts(in_cnt);
+                            if (H5Sselect_hyperslab(incnt_space_id, H5S_SELECT_SET, offset2, nullptr, count2, nullptr) >= 0 &&
+                                _read_h5d<T_real>(incnt_id, memoryspace_id2, incnt_space_id, H5P_DEFAULT, &in_cnt) >= 0)
+                            {
+                                spectra->input_counts(in_cnt * 1000.0);
+                            }
+                            else all_reads_ok = false;
                         }
-                        if (outcnt_id > -1)
+                        if (outcnt_space_id > -1)
                         {
-                            error = _read_h5d<T_real>(outcnt_id, memoryspace_id2, memoryspace_id2, H5P_DEFAULT, &out_cnt);
-                            out_cnt *= 1000.0;
-                            spectra->output_counts(out_cnt);
+                            if (H5Sselect_hyperslab(outcnt_space_id, H5S_SELECT_SET, offset2, nullptr, count2, nullptr) >= 0 &&
+                                _read_h5d<T_real>(outcnt_id, memoryspace_id2, outcnt_space_id, H5P_DEFAULT, &out_cnt) >= 0)
+                            {
+                                spectra->output_counts(out_cnt * 1000.0);
+                            }
+                            else all_reads_ok = false;
                         }
                     }
                     else
                     {
-                        offset_meta[2] = detector_lookup[elt_str];
+                        auto elt_itr = detector_lookup.find(elt_str);
+                        auto incnt_itr = detector_lookup.find(incnt_str);
+                        auto outcnt_itr = detector_lookup.find(outcnt_str);
+                        if (elt_itr == detector_lookup.end() || incnt_itr == detector_lookup.end() || outcnt_itr == detector_lookup.end())
+                        {
+                            all_reads_ok = false;
+                            continue;
+                        }
+                        offset_meta[2] = static_cast<hsize_t>(elt_itr->second);
                         H5Sselect_hyperslab(dataspace_detectors_id, H5S_SELECT_SET, offset_meta, nullptr, count_meta, nullptr);
                         error = _read_h5d<T_real>(dset_detectors_id, memoryspace_meta_id, dataspace_detectors_id, H5P_DEFAULT, &live_time);
                         el_time = live_time / time_base;
                         spectra->elapsed_livetime(el_time);
 
-                        offset_meta[2] = detector_lookup[incnt_str];
+                        offset_meta[2] = static_cast<hsize_t>(incnt_itr->second);
                         H5Sselect_hyperslab(dataspace_detectors_id, H5S_SELECT_SET, offset_meta, nullptr, count_meta, nullptr);
                         error = _read_h5d<T_real>(dset_detectors_id, memoryspace_meta_id, dataspace_detectors_id, H5P_DEFAULT, &in_cnt);
                         spectra->input_counts(in_cnt * 1000.0);
 
-                        offset_meta[2] = detector_lookup[outcnt_str];
+                        offset_meta[2] = static_cast<hsize_t>(outcnt_itr->second);
                         H5Sselect_hyperslab(dataspace_detectors_id, H5S_SELECT_SET, offset_meta, nullptr, count_meta, nullptr);
                         error = _read_h5d<T_real>(dset_detectors_id, memoryspace_meta_id, dataspace_detectors_id, H5P_DEFAULT, &out_cnt);
                         spectra->output_counts(out_cnt * 1000.0);
@@ -3557,6 +4029,7 @@ public:
             else
             {
                 logE << "Could not read row " << row << "\n";
+                all_reads_ok = false;
             }
         }
 
@@ -3568,7 +4041,7 @@ public:
         //std::time_t end_time = std::chrono::system_clock::to_time_t(end);
 
         logI << "elapsed time: " << elapsed_seconds.count() << "s" << "\n";
-        return true;
+        return all_reads_ok;
     }
 
     //-----------------------------------------------------------------------------
@@ -3577,6 +4050,11 @@ public:
 	bool load_spectra_volume_gsecars(std::string path, size_t detector_num, data_struct::Spectra_Volume<T_real>* spec_vol, bool log_error = true)
     {
         std::lock_guard<std::mutex> lock(_mutex);
+
+        if (spec_vol == nullptr)
+        {
+            return false;
+        }
 
         //_is_loaded = ERROR_LOADING;
         std::chrono::time_point<std::chrono::system_clock> start, end;
@@ -3744,15 +4222,15 @@ public:
 
 
         //chunking is 1 x col x samples
-        buffer.resize(dims_in[1] * dims_in[2]); //  cols x spectra_size
-        count_row[0] = dims_in[1];
-        count_row[1] = dims_in[2];
-
-        if (dims_in[0] == 0 && dims_in[1] == 0 && dims_in[2] == 0)
+        if (dims_in[0] == 0 || dims_in[1] == 0 || dims_in[2] == 0 ||
+            dims_in[1] > std::numeric_limits<size_t>::max() / dims_in[2])
         {
             _close_h5_objects(close_map);
             return false;
         }
+        buffer.resize(static_cast<size_t>(dims_in[1] * dims_in[2])); // cols x spectra_size
+        count_row[0] = dims_in[1];
+        count_row[1] = dims_in[2];
 
         if (spec_vol->rows() < dims_in[0] || spec_vol->cols() < dims_in[1] || spec_vol->samples_size() < dims_in[2])
         {
@@ -3774,6 +4252,7 @@ public:
         T_real out_cnt = 1.0;
 
 
+        bool all_reads_ok = true;
         for (size_t row = 0; row < dims_in[0]; row++)
         {
             offset[0] = row;
@@ -3800,21 +4279,25 @@ public:
                     {
                         spectra->elapsed_realtime(real_time);
                     }
+                    else all_reads_ok = false;
                     error = _read_h5d<T_real>(livetime_id, memoryspace_meta_id, livetime_dataspace_id, H5P_DEFAULT, &live_time);
                     if (error > -1)
                     {
                         spectra->elapsed_livetime(live_time);
                     }
+                    else all_reads_ok = false;
                     error = _read_h5d<T_real>(inpcounts_id, memoryspace_meta_id, inpcounts_dataspace_id, H5P_DEFAULT, &in_cnt);
                     if (error > -1)
                     {
                         spectra->input_counts(in_cnt);
                     }
+                    else all_reads_ok = false;
                     error = _read_h5d<T_real>(outcounts_id, memoryspace_meta_id, outcounts_dataspace_id, H5P_DEFAULT, &out_cnt);
                     if (error > -1)
                     {
                         spectra->output_counts(out_cnt);
                     }
+                    else all_reads_ok = false;
 
                     //spectra->recalc_elapsed_livetime();
 
@@ -3827,6 +4310,7 @@ public:
             else
             {
                 logE << "Could not read row " << row << "\n";
+                all_reads_ok = false;
             }
         }
 
@@ -3838,7 +4322,7 @@ public:
         //std::time_t end_time = std::chrono::system_clock::to_time_t(end);
 
         logI << "elapsed time: " << elapsed_seconds.count() << "s" << "\n";
-        return true;
+        return all_reads_ok;
     }
 
     //-----------------------------------------------------------------------------
@@ -3846,6 +4330,10 @@ public:
     template<typename T_real>
     bool load_spectra_volume_bnl(std::string path, size_t detector_num, data_struct::Spectra_Volume<T_real>* spec_vol, bool log_error = true)
     {
+        if (spec_vol == nullptr)
+        {
+            return false;
+        }
         data_struct::Scan_Info<T_real> scan_info;
         T_real dwell = 1.0;
         bool has_scaninfo = get_scalers_and_metadata_bnl(path, scan_info);
@@ -3856,7 +4344,15 @@ public:
             {
                 if (itr.name == STR_BNL_PARAM_DWELL)
                 {
-                    dwell = std::stof(itr.value);
+                    try
+                    {
+                        dwell = static_cast<T_real>(std::stod(itr.value));
+                    }
+                    catch (const std::exception&)
+                    {
+                        logW << "Invalid dwell value '" << itr.value << "' in " << path << "\n";
+                        return false;
+                    }
                     break;
                 }
             }
@@ -3971,15 +4467,15 @@ public:
 
 
         //chunking is 1 x col x samples
-        buffer.resize(dims_in[1] * dims_in[2]); //  cols x spectra_size
-        count_row[0] = dims_in[1];
-        count_row[1] = dims_in[2];
-
-        if (dims_in[0] == 0 && dims_in[1] == 0 && dims_in[2] == 0)
+        if (dims_in[0] == 0 || dims_in[1] == 0 || dims_in[2] == 0 ||
+            dims_in[1] > std::numeric_limits<size_t>::max() / dims_in[2])
         {
             _close_h5_objects(close_map);
             return false;
         }
+        buffer.resize(static_cast<size_t>(dims_in[1] * dims_in[2])); // cols x spectra_size
+        count_row[0] = dims_in[1];
+        count_row[1] = dims_in[2];
 
         if (spec_vol->rows() < dims_in[0] || spec_vol->cols() < dims_in[1] || spec_vol->samples_size() < dims_in[2])
         {
@@ -3997,6 +4493,7 @@ public:
 
 
 
+        bool all_reads_ok = true;
         for (size_t row = 0; row < dims_in[0]; row++)
         {
             offset[0] = row;
@@ -4055,6 +4552,7 @@ public:
             else
             {
                 logE << "Could not read row " << row << "\n";
+                all_reads_ok = false;
             }
         }
 
@@ -4066,7 +4564,7 @@ public:
         //std::time_t end_time = std::chrono::system_clock::to_time_t(end);
 
         logI << "elapsed time: " << elapsed_seconds.count() << "s" << "\n";
-        return true;
+        return all_reads_ok;
     }
 
     //-----------------------------------------------------------------------------
@@ -4074,6 +4572,10 @@ public:
     template<typename T_real>
     bool load_integrated_spectra_bnl(std::string path, size_t detector_num, data_struct::Spectra<T_real>* spec, [[maybe_unused]] bool log_error)
     {
+        if (spec == nullptr)
+        {
+            return false;
+        }
         data_struct::Spectra_Volume<T_real> spec_vol;
         bool retval = load_spectra_volume_bnl(path, detector_num, &spec_vol);
         if (retval)
@@ -4089,6 +4591,11 @@ public:
     bool load_and_integrate_spectra_volume(std::string path, size_t detector_num, data_struct::Spectra<T_real>* spectra)
     {
         std::lock_guard<std::mutex> lock(_mutex);
+
+        if (spectra == nullptr || detector_num > 3)
+        {
+            return false;
+        }
 
 
         std::chrono::time_point<std::chrono::system_clock> start, end;
@@ -4187,7 +4694,13 @@ public:
             count[i] = dims_in[i];
         }
 
-        buffer.resize(dims_in[0] * dims_in[2]); // spectra_size x cols
+        if (dims_in[0] == 0 || dims_in[1] == 0 || dims_in[2] == 0 ||
+            dims_in[0] > std::numeric_limits<size_t>::max() / dims_in[2])
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        buffer.resize(static_cast<size_t>(dims_in[0] * dims_in[2])); // spectra_size x cols
         count_row[0] = dims_in[0];
         count_row[1] = dims_in[2];
 
@@ -4216,6 +4729,21 @@ public:
         T_real in_cnt_total = 0.0;
         T_real out_cnt_total = 0.0;
 
+        auto metadata_shape_is_valid = [&](hid_t space) -> bool
+        {
+            if (H5Sget_simple_extent_ndims(space) != 3) return false;
+            hsize_t metadata_dims[3] = { 0,0,0 };
+            return H5Sget_simple_extent_dims(space, metadata_dims, nullptr) >= 0 &&
+                   detector_num < metadata_dims[0] && dims_in[1] <= metadata_dims[1] && dims_in[2] <= metadata_dims[2];
+        };
+        if (!metadata_shape_is_valid(dataspace_lt_id) || !metadata_shape_is_valid(dataspace_rt_id) ||
+            !metadata_shape_is_valid(dataspace_inct_id) || !metadata_shape_is_valid(dataspace_outct_id))
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+
+        bool all_reads_ok = true;
         offset_meta[0] = detector_num;
         for (size_t row = 0; row < dims_in[1]; row++)
         {
@@ -4233,19 +4761,19 @@ public:
 
                     H5Sselect_hyperslab(dataspace_lt_id, H5S_SELECT_SET, offset_meta, nullptr, count_meta, nullptr);
                     error = _read_h5d<T_real>(dset_lt_id, memoryspace_meta_id, dataspace_lt_id, H5P_DEFAULT, &live_time);
-                    live_time_total += live_time;
+                    if (error >= 0) live_time_total += live_time; else all_reads_ok = false;
 
                     H5Sselect_hyperslab(dataspace_rt_id, H5S_SELECT_SET, offset_meta, nullptr, count_meta, nullptr);
                     error = _read_h5d<T_real>(dset_rt_id, memoryspace_meta_id, dataspace_rt_id, H5P_DEFAULT, &real_time);
-                    real_time_total += real_time;
+                    if (error >= 0) real_time_total += real_time; else all_reads_ok = false;
 
                     H5Sselect_hyperslab(dataspace_inct_id, H5S_SELECT_SET, offset_meta, nullptr, count_meta, nullptr);
                     error = _read_h5d<T_real>(dset_incnt_id, memoryspace_meta_id, dataspace_inct_id, H5P_DEFAULT, &in_cnt);
-                    in_cnt_total += in_cnt;
+                    if (error >= 0) in_cnt_total += in_cnt; else all_reads_ok = false;
 
                     H5Sselect_hyperslab(dataspace_outct_id, H5S_SELECT_SET, offset_meta, nullptr, count_meta, nullptr);
                     error = _read_h5d<T_real>(dset_outcnt_id, memoryspace_meta_id, dataspace_outct_id, H5P_DEFAULT, &out_cnt);
-                    out_cnt_total += out_cnt;
+                    if (error >= 0) out_cnt_total += out_cnt; else all_reads_ok = false;
 
                     for (size_t s = 0; s < count_row[0]; s++)
                     {
@@ -4258,6 +4786,7 @@ public:
             else
             {
                 logE << "reading row " << row << "\n";
+                all_reads_ok = false;
             }
         }
 
@@ -4275,7 +4804,7 @@ public:
 
         logI << "elapsed time: " << elapsed_seconds.count() << "s" << "\n";
 
-        return true;
+        return all_reads_ok;
     }
 
     //-----------------------------------------------------------------------------
@@ -4289,6 +4818,11 @@ public:
                                       int col_idx_end = -1)
     {
         std::lock_guard<std::mutex> lock(_mutex);
+
+        if (spectra_volume == nullptr)
+        {
+            return false;
+        }
 
         //_is_loaded = ERROR_LOADING;
         std::chrono::time_point<std::chrono::system_clock> start, end;
@@ -4363,15 +4897,15 @@ public:
             count[i] = dims_in[i];
         }
 
-        if (row_idx_end < row_idx_start)
+        if (dims_in[0] == 0 || dims_in[1] == 0 || dims_in[2] == 0)
         {
-            row_idx_end = dims_in[1];
+            _close_h5_objects(close_map);
+            return false;
         }
-
-        if (col_idx_end < col_idx_start)
-        {
-            col_idx_end = dims_in[2];
-        }
+        row_idx_start = std::clamp(row_idx_start, 0, static_cast<int>(std::min<hsize_t>(dims_in[1], INT_MAX)));
+        col_idx_start = std::clamp(col_idx_start, 0, static_cast<int>(std::min<hsize_t>(dims_in[2], INT_MAX)));
+        if (row_idx_end < row_idx_start || static_cast<hsize_t>(row_idx_end) > dims_in[1]) row_idx_end = static_cast<int>(dims_in[1]);
+        if (col_idx_end < col_idx_start || static_cast<hsize_t>(col_idx_end) > dims_in[2]) col_idx_end = static_cast<int>(dims_in[2]);
 
         spectra_volume->resize_and_zero(dims_in[1], dims_in[2], dims_in[0]);
 
@@ -4394,6 +4928,7 @@ public:
 
         //offset[1] = row;
 
+        bool all_reads_ok = true;
         for (size_t row = (size_t)row_idx_start; row < (size_t)row_idx_end; row++)
         {
             offset[1] = row;
@@ -4410,6 +4945,8 @@ public:
                 if (error != 0)
                 {
                     logW << "Counld not read row " << row << " col " << col << "\n";
+                    all_reads_ok = false;
+                    continue;
                 }
 
                 H5Sselect_hyperslab(dataspace_lt_id, H5S_SELECT_SET, offset_time, nullptr, count_time, nullptr);
@@ -4417,10 +4954,14 @@ public:
                 H5Sselect_hyperslab(dataspace_inct_id, H5S_SELECT_SET, offset_time, nullptr, count_time, nullptr);
                 H5Sselect_hyperslab(dataspace_outct_id, H5S_SELECT_SET, offset_time, nullptr, count_time, nullptr);
 
-                error = _read_h5d<T_real>(dset_rt_id, memoryspace_meta_id, dataspace_rt_id, H5P_DEFAULT, (void*)&real_time);
-                error = _read_h5d<T_real>(dset_lt_id, memoryspace_meta_id, dataspace_lt_id, H5P_DEFAULT, (void*)&live_time);
-                error = _read_h5d<T_real>(dset_incnt_id, memoryspace_meta_id, dataspace_inct_id, H5P_DEFAULT, (void*)&in_cnt);
-                error = _read_h5d<T_real>(dset_outcnt_id, memoryspace_meta_id, dataspace_outct_id, H5P_DEFAULT, (void*)&out_cnt);
+                if (_read_h5d<T_real>(dset_rt_id, memoryspace_meta_id, dataspace_rt_id, H5P_DEFAULT, (void*)&real_time) < 0 ||
+                    _read_h5d<T_real>(dset_lt_id, memoryspace_meta_id, dataspace_lt_id, H5P_DEFAULT, (void*)&live_time) < 0 ||
+                    _read_h5d<T_real>(dset_incnt_id, memoryspace_meta_id, dataspace_inct_id, H5P_DEFAULT, (void*)&in_cnt) < 0 ||
+                    _read_h5d<T_real>(dset_outcnt_id, memoryspace_meta_id, dataspace_outct_id, H5P_DEFAULT, (void*)&out_cnt) < 0)
+                {
+                    all_reads_ok = false;
+                    continue;
+                }
 
                 spectra->elapsed_livetime(live_time);
                 spectra->elapsed_realtime(real_time);
@@ -4437,7 +4978,7 @@ public:
 
         logI << "elapsed time: " << elapsed_seconds.count() << "s\n";
 
-        return true;
+        return all_reads_ok;
     }
 
     //-----------------------------------------------------------------------------
@@ -4473,6 +5014,11 @@ public:
     bool load_integrated_spectra_analyzed_h5_roi(const std::string &path, const ROI_Vec& roi_pizels, data_struct::Spectra<T_real>* int_spectra, std::unordered_map<std::string, T_real> &out_scaler_sum_map)
     {
         std::lock_guard<std::mutex> lock(_mutex);
+
+        if (int_spectra == nullptr || roi_pizels.empty())
+        {
+            return false;
+        }
 
         bool is_v9 = false;
         //_is_loaded = ERROR_LOADING;
@@ -4545,8 +5091,13 @@ public:
         close_map.push({ memtype, H5O_DATATYPE });
 
         //  read scaler names and search for elt1, ert1, incnt1, outcnt1
-        hsize_t dims_out[1];
-        H5Sget_simple_extent_dims(dataspace_scaler_names, &dims_out[0], nullptr);
+        hsize_t dims_out[1] = { 0 };
+        if (H5Sget_simple_extent_ndims(dataspace_scaler_names) != 1 ||
+            H5Sget_simple_extent_dims(dataspace_scaler_names, dims_out, nullptr) < 0)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
         char tmp_name[256] = { 0 };
         memoryspace_1 = H5Screate_simple(1, count, nullptr);
         close_map.push({ memoryspace_1, H5O_DATASPACE });
@@ -4635,6 +5186,20 @@ public:
             return false;
         }
 
+        if (dims_in[0] == 0 || dims_in[1] == 0 || dims_in[2] == 0 ||
+            H5Sget_simple_extent_ndims(dataspace_scalers) != 3)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        hsize_t scaler_dims[3] = { 0,0,0 };
+        if (H5Sget_simple_extent_dims(dataspace_scalers, scaler_dims, nullptr) < 0 ||
+            scaler_dims[1] < dims_in[1] || scaler_dims[2] < dims_in[2])
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+
         for (int i = 0; i < rank; i++)
         {
 
@@ -4662,9 +5227,16 @@ public:
         T_real in_cnt = 1.0;
         T_real out_cnt = 1.0;
 
+        bool all_reads_ok = true;
         T_real sum_pixel = 0.0;
         for (auto& itr : roi_pizels)
         {
+            if (itr.first < 0 || itr.second < 0 ||
+                static_cast<hsize_t>(itr.first) >= dims_in[2] || static_cast<hsize_t>(itr.second) >= dims_in[1])
+            {
+                all_reads_ok = false;
+                continue;
+            }
             hsize_t xoffset = itr.first;
             hsize_t yoffset = itr.second;
             
@@ -4685,9 +5257,11 @@ public:
             if (error != 0)
             {
                 logW << "Counld not read row " << yoffset << " col " << xoffset << "\n";
+                all_reads_ok = false;
+                continue;
             }
 
-            if(us_ic_off != -1)
+            if (us_ic_off != static_cast<hsize_t>(-1))
             {
                 count[0] = 1;
                 offset[0] = us_ic_off;
@@ -4696,13 +5270,14 @@ public:
                 if (error != 0)
                 {   
                     logW<<"Could not read us_ic at index "<<itr.first<<" , "<<itr.second<<"\n";
+                    all_reads_ok = false;
                 }
                 else
                 {
                     us_ic_sum += tmp_flt;
                 }
             }
-            if(ds_ic_off != -1)
+            if (ds_ic_off != static_cast<hsize_t>(-1))
             {
                 count[0] = 1;
                 offset[0] = ds_ic_off;
@@ -4711,13 +5286,14 @@ public:
                 if (error != 0)
                 {   
                     logW<<"Could not read ds_ic at index "<<itr.first<<" , "<<itr.second<<"\n";
+                    all_reads_ok = false;
                 }
                 else
                 {
                     ds_ic_sum += tmp_flt;
                 }
             }
-            if(sr_curr_off != -1)
+            if (sr_curr_off != static_cast<hsize_t>(-1))
             {
                 count[0] = 1;
                 offset[0] = sr_curr_off;
@@ -4726,6 +5302,7 @@ public:
                 if (error != 0)
                 {   
                     logW<<"Could not read sr_curr_off at index "<<itr.first<<" , "<<itr.second<<"\n";
+                    all_reads_ok = false;
                 }
                 else
                 {
@@ -4735,6 +5312,12 @@ public:
 
             if (is_v9)
             {
+                if (elt_off == static_cast<hsize_t>(-1) || ert_off == static_cast<hsize_t>(-1) ||
+                    in_off == static_cast<hsize_t>(-1) || out_off == static_cast<hsize_t>(-1))
+                {
+                    all_reads_ok = false;
+                    continue;
+                }
                 count[0] = 1;
 
                 offset[0] = elt_off;
@@ -4768,10 +5351,14 @@ public:
                 H5Sselect_hyperslab(dataspace_inct_id, H5S_SELECT_SET, offset_time, nullptr, count_time, nullptr);
                 H5Sselect_hyperslab(dataspace_outct_id, H5S_SELECT_SET, offset_time, nullptr, count_time, nullptr);
 
-                error = _read_h5d<T_real>(dset_rt_id, memoryspace_meta_id, dataspace_rt_id, H5P_DEFAULT, (void*)&real_time);
-                error = _read_h5d<T_real>(dset_lt_id, memoryspace_meta_id, dataspace_lt_id, H5P_DEFAULT, (void*)&live_time);
-                error = _read_h5d<T_real>(dset_incnt_id, memoryspace_meta_id, dataspace_inct_id, H5P_DEFAULT, (void*)&in_cnt);
-                error = _read_h5d<T_real>(dset_outcnt_id, memoryspace_meta_id, dataspace_outct_id, H5P_DEFAULT, (void*)&out_cnt);
+                if (_read_h5d<T_real>(dset_rt_id, memoryspace_meta_id, dataspace_rt_id, H5P_DEFAULT, (void*)&real_time) < 0 ||
+                    _read_h5d<T_real>(dset_lt_id, memoryspace_meta_id, dataspace_lt_id, H5P_DEFAULT, (void*)&live_time) < 0 ||
+                    _read_h5d<T_real>(dset_incnt_id, memoryspace_meta_id, dataspace_inct_id, H5P_DEFAULT, (void*)&in_cnt) < 0 ||
+                    _read_h5d<T_real>(dset_outcnt_id, memoryspace_meta_id, dataspace_outct_id, H5P_DEFAULT, (void*)&out_cnt) < 0)
+                {
+                    all_reads_ok = false;
+                    continue;
+                }
             }
 
             spectra.elapsed_livetime(live_time);
@@ -4782,6 +5369,8 @@ public:
             if(false == int_spectra->add(spectra))
             {
                 logW<<"Could not add spectra to int_spectra\n";
+                all_reads_ok = false;
+                continue;
             }
             sum_pixel += 1.0;
         }
@@ -4790,6 +5379,10 @@ public:
 
         _close_h5_objects(close_map);
 
+        if (sum_pixel <= 0)
+        {
+            return false;
+        }
         out_scaler_sum_map[STR_US_IC] = us_ic_sum / sum_pixel;
         out_scaler_sum_map[STR_DS_IC] = ds_ic_sum / sum_pixel;
         out_scaler_sum_map[STR_SR_CURRENT] = sr_curr_summ / sum_pixel;
@@ -4800,7 +5393,7 @@ public:
 
         logI << "elapsed time: " << elapsed_seconds.count() << "s\n";
 
-        return true;
+        return all_reads_ok;
     }
  
     //-----------------------------------------------------------------------------
@@ -4814,6 +5407,11 @@ public:
     {
         std::lock_guard<std::mutex> lock(_mutex);
 
+        if (override_values == nullptr)
+        {
+            return false;
+        }
+
         //_is_loaded = ERROR_LOADING;
         std::chrono::time_point<std::chrono::system_clock> start, end;
         start = std::chrono::system_clock::now();
@@ -4823,11 +5421,8 @@ public:
         logI << path << "\n";
 
         std::map<std::string, data_struct::ArrayXXr<T_real>> scalers_map;
-        T_real srcurrent, us_ic, us_fm, ds_ic;
+        T_real srcurrent = 1, us_ic = 1, us_fm = 1, ds_ic = 1;
         hid_t    file_id = -1, ds_ic_id = -1, us_ic_id = -1, us_fm_id = -1, srcurrent_id = -1;
-        hid_t d_space;
-        hid_t d_type;
-        hid_t status;
         //herr_t   error;
         //hsize_t offset[1] = {0};
         hsize_t count[1] = { 1 };
@@ -4878,71 +5473,64 @@ public:
         }
 
 
+        bool all_reads_ok = true;
+        auto read_scalar = [&](hid_t dataset, T_real& value) -> bool
+        {
+            hid_t space = H5Dget_space(dataset);
+            if (space < 0) return false;
+            close_map.push({ space, H5O_DATASPACE });
+            if (H5Sget_simple_extent_npoints(space) != 1) return false;
+            return _read_h5d<T_real>(dataset, readwrite_space, space, H5P_DEFAULT, &value) >= 0;
+        };
+
         if (srcurrent_id > -1)
         {
-            //read in scaler
-            d_space = H5Dget_space(srcurrent_id);
-            close_map.push({ d_space, H5O_DATASPACE });
-            d_type = H5Dget_type(srcurrent_id);
-            close_map.push({ d_type, H5O_DATATYPE });
-            status = H5Dread(srcurrent_id, d_type, readwrite_space, d_space, H5P_DEFAULT, (void*)&srcurrent);
-            if (status > -1)
+            if (read_scalar(srcurrent_id, srcurrent))
             {
                 override_values->sr_current = (srcurrent);
             }
+            else all_reads_ok = false;
         }
-        else if(scalers_map.contains(STR_SR_CURRENT) )
+        else if(scalers_map.contains(STR_SR_CURRENT) && scalers_map.at(STR_SR_CURRENT).size() > 0)
         {
             override_values->sr_current = scalers_map.at(STR_SR_CURRENT).sum() / scalers_map.at(STR_SR_CURRENT).size();
         }
 
         if (us_ic_id > -1)
         {
-            d_space = H5Dget_space(us_ic_id);
-            close_map.push({ d_space, H5O_DATASPACE });
-            d_type = H5Dget_type(us_ic_id);
-            close_map.push({ d_type, H5O_DATATYPE });
-            status = H5Dread(us_ic_id, d_type, readwrite_space, d_space, H5P_DEFAULT, (void*)&us_ic);
-            if (status > -1)
+            if (read_scalar(us_ic_id, us_ic))
             {
                 override_values->US_IC = (us_ic);
             }
+            else all_reads_ok = false;
         }
-        else if (scalers_map.contains(STR_US_IC) )
+        else if (scalers_map.contains(STR_US_IC) && scalers_map.at(STR_US_IC).size() > 0)
         {
             override_values->US_IC = scalers_map.at(STR_US_IC).sum() / scalers_map.at(STR_US_IC).size();
         }
 
         if (us_fm_id > -1)
         {
-            d_space = H5Dget_space(us_fm_id);
-            close_map.push({ d_space, H5O_DATASPACE });
-            d_type = H5Dget_type(us_fm_id);
-            close_map.push({ d_type, H5O_DATATYPE });
-            status = H5Dread(us_fm_id, d_type, readwrite_space, d_space, H5P_DEFAULT, (void*)&us_fm);
-            if (status > -1)
+            if (read_scalar(us_fm_id, us_fm))
             {
                 override_values->US_FM = (us_fm);
             }
+            else all_reads_ok = false;
         }
-        else if (scalers_map.contains(STR_US_FM) )
+        else if (scalers_map.contains(STR_US_FM) && scalers_map.at(STR_US_FM).size() > 0)
         {
             override_values->US_FM = scalers_map.at(STR_US_FM).sum() / scalers_map.at(STR_US_FM).size();
         }
 
         if (ds_ic_id > -1)
         {
-            d_space = H5Dget_space(ds_ic_id);
-            close_map.push({ d_space, H5O_DATASPACE });
-            d_type = H5Dget_type(ds_ic_id);
-            close_map.push({ d_type, H5O_DATATYPE });
-            status = H5Dread(ds_ic_id, d_type, readwrite_space, d_space, H5P_DEFAULT, (void*)&ds_ic);
-            if (status > -1)
+            if (read_scalar(ds_ic_id, ds_ic))
             {
                 override_values->DS_IC = (ds_ic);
             }
+            else all_reads_ok = false;
         }
-        else if (scalers_map.contains(STR_DS_IC) )
+        else if (scalers_map.contains(STR_DS_IC) && scalers_map.at(STR_DS_IC).size() > 0)
         {
             override_values->DS_IC = scalers_map.at(STR_DS_IC).sum() / scalers_map.at(STR_DS_IC).size();
         }
@@ -4956,7 +5544,7 @@ public:
 
         logI << "elapsed time: " << elapsed_seconds.count() << "s" << "\n";
 
-        return true;
+        return all_reads_ok;
     }
 
     //-----------------------------------------------------------------------------
@@ -5050,6 +5638,7 @@ public:
     {
 
         std::lock_guard<std::mutex> lock(_mutex);
+        Global_Close_Scope close_scope(_global_close_map);
 
         std::chrono::time_point<std::chrono::system_clock> start, end;
         start = std::chrono::system_clock::now();
@@ -5093,9 +5682,13 @@ public:
         {
             hid_t d_space = H5Dget_space(num_standards_id);
             close_map.push({ d_space, H5O_DATASPACE });
-            hid_t d_type = H5Dget_type(num_standards_id);
-            close_map.push({ d_type, H5O_DATATYPE });
-            status = H5Dread(num_standards_id, d_type, readwrite_space, d_space, H5P_DEFAULT, (void*)&num_standards);
+            if (H5Sget_simple_extent_npoints(d_space) != 1 ||
+                H5Dread(num_standards_id, H5T_NATIVE_INT, readwrite_space, d_space, H5P_DEFAULT, &num_standards) < 0 ||
+                num_standards < 0 || num_standards > 10000)
+            {
+                _close_h5_objects(close_map);
+                return false;
+            }
         }
         else
         {
@@ -5120,12 +5713,16 @@ public:
             {
                 hid_t d_space = H5Dget_space(name_id);
                 close_map.push({ d_space, H5O_DATASPACE });
-                hid_t d_type = H5Dget_type(name_id);
-                close_map.push({ d_type, H5O_DATATYPE });
-                status = H5Dread(name_id, d_type, readwrite_space, d_space, H5P_DEFAULT, (void*)dset_name);
+                hid_t name_memtype = H5Tcopy(H5T_C_S1);
+                H5Tset_size(name_memtype, sizeof(dset_name) - 1);
+                close_map.push({ name_memtype, H5O_DATATYPE });
+                memset(dset_name, 0, sizeof(dset_name));
+                status = H5Sget_simple_extent_npoints(d_space) == 1
+                       ? H5Dread(name_id, name_memtype, readwrite_space, d_space, H5P_DEFAULT, dset_name)
+                       : -1;
                 if (status > -1)
                 {
-                    std_name = std::string(dset_name, 2047);
+                    std_name = std::string(dset_name, strnlen(dset_name, sizeof(dset_name)));
                     std_name.erase(std::remove_if(std_name.begin(), std_name.end(), ::isspace), std_name.end());
                 }
             }
@@ -5264,7 +5861,20 @@ public:
             return false;
         }
         std::vector<hsize_t> dims_out(rank);
-        H5Sget_simple_extent_dims(counts_dspace_id, &dims_out[0], nullptr);
+        if (H5Sget_simple_extent_dims(counts_dspace_id, dims_out.data(), nullptr) < 0 ||
+            dims_out[0] == 0 || dims_out[1] == 0 || dims_out[2] == 0 ||
+            dims_out[1] > std::numeric_limits<size_t>::max() / dims_out[2] ||
+            H5Sget_simple_extent_ndims(channels_dspace_id) != 1)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        hsize_t channel_dims[1] = { 0 };
+        if (H5Sget_simple_extent_dims(channels_dspace_id, channel_dims, nullptr) < 0 || channel_dims[0] < dims_out[0])
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
 
         filetype = H5Tcopy(H5T_C_S1);
         close_map.push({ filetype, H5O_DATATYPE });
@@ -5288,19 +5898,32 @@ public:
         H5Sselect_hyperslab(memoryspace_id, H5S_SELECT_SET, offset, nullptr, count, nullptr);
         H5Sselect_hyperslab(memoryspace_name_id, H5S_SELECT_SET, offset_name, nullptr, count_name, nullptr);
 
+        bool all_reads_ok = true;
         for (hsize_t el_idx = 0; el_idx < dims_out[0]; el_idx++)
         {
             offset[0] = el_idx;
             offset_name[0] = el_idx;
-            memset(&tmp_name[0], 0, 254);
+            memset(tmp_name, 0, sizeof(tmp_name));
             H5Sselect_hyperslab(channels_dspace_id, H5S_SELECT_SET, offset_name, nullptr, count_name, nullptr);
             error = H5Dread(channels_dset_id, memtype, memoryspace_name_id, channels_dspace_id, H5P_DEFAULT, (void*)&tmp_name[0]);
-            std::string el_name = std::string(tmp_name);
-            scalers_map.emplace(std::pair<std::string, data_struct::ArrayXXr<T_real>>(el_name, data_struct::ArrayXXr<T_real>()));
-            scalers_map.at(el_name).resize(count[1], count[2]);
+            if (error < 0)
+            {
+                all_reads_ok = false;
+                continue;
+            }
+            auto name_end = std::find(tmp_name, tmp_name + sizeof(tmp_name), '\0');
+            std::string el_name(tmp_name, name_end);
+            if (el_name.empty())
+            {
+                all_reads_ok = false;
+                continue;
+            }
+            auto& scaler = scalers_map[el_name];
+            scaler.resize(count[1], count[2]);
 
             H5Sselect_hyperslab(counts_dspace_id, H5S_SELECT_SET, offset, nullptr, count, nullptr);
-            status = _read_h5d<T_real>(counts_dset_id, memoryspace_id, counts_dspace_id, H5P_DEFAULT, (void*)(scalers_map.at(el_name).data()));
+            status = _read_h5d<T_real>(counts_dset_id, memoryspace_id, counts_dspace_id, H5P_DEFAULT, scaler.data());
+            if (status < 0) all_reads_ok = false;
         }
 
 
@@ -5312,7 +5935,7 @@ public:
             itr.second = itr.second.unaryExpr([](T_real v) { return std::isfinite(v) ? v : 0.0f; });
         }
 
-        return true;
+        return all_reads_ok;
     }
 
     //-----------------------------------------------------------------------------
@@ -5320,6 +5943,11 @@ public:
     template<typename T_real>
     bool load_scan_info_analyzed_h5(std::string path, data_struct::Detector<T_real>* detector, data_struct::Scan_Info<T_real> &scan_info)
     {
+
+        if (detector == nullptr)
+        {
+            return false;
+        }
 
         hid_t file_id = -1;
         hid_t x_axis_id = -1;
@@ -5330,7 +5958,6 @@ public:
         herr_t status;
         hid_t amp_space = -1;
         char tmp_char[256] = { 0 };
-        hid_t type;
         std::stack<std::pair<hid_t, H5_OBJECTS> > close_map;
 
         if (false == _open_h5_object(file_id, H5O_FILE, close_map, path, -1))
@@ -5354,6 +5981,11 @@ public:
         close_map.push({ x_space, H5O_DATASPACE });
         hid_t y_space = H5Dget_space(y_axis_id);
         close_map.push({ y_space, H5O_DATASPACE });
+        if (H5Sget_simple_extent_ndims(x_space) != 2 || H5Sget_simple_extent_ndims(y_space) != 2)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
         status = H5Sget_simple_extent_dims(x_space, &xdims[0], nullptr);
         if (status < 0)
         {
@@ -5370,19 +6002,28 @@ public:
             return false;
         }
 
-        scan_info.meta_info.x_axis.resize(xdims[0], xdims[1]);
-        scan_info.meta_info.y_axis.resize(ydims[0], ydims[1]);
+        if (xdims[0] == 0 || xdims[1] == 0 || ydims[0] == 0 || ydims[1] == 0 ||
+            xdims[0] > static_cast<hsize_t>(std::numeric_limits<Eigen::Index>::max()) / xdims[1] ||
+            ydims[0] > static_cast<hsize_t>(std::numeric_limits<Eigen::Index>::max()) / ydims[1])
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        scan_info.meta_info.x_axis.resize(static_cast<Eigen::Index>(xdims[0]), static_cast<Eigen::Index>(xdims[1]));
+        scan_info.meta_info.y_axis.resize(static_cast<Eigen::Index>(ydims[0]), static_cast<Eigen::Index>(ydims[1]));
 
         status = _read_h5d<T_real>(x_axis_id, x_space, x_space, H5P_DEFAULT, scan_info.meta_info.x_axis.data());
         if (status < 0)
         {
-            logW << "Failed reading x_axis\n";
+            _close_h5_objects(close_map);
+            return false;
         }
 
         status = _read_h5d<T_real>(y_axis_id, y_space, y_space, H5P_DEFAULT, scan_info.meta_info.y_axis.data());
         if (status < 0)
         {
-            logW << "Failed reading x_axis\n";
+            _close_h5_objects(close_map);
+            return false;
         }
 
         // US_AMPS_NUM
@@ -5394,11 +6035,19 @@ public:
 
         amp_space = H5Dget_space(amp_id);
         close_map.push({ amp_space, H5O_DATASPACE });
-
-        status = _read_h5d<T_real>(amp_id, amp_space, amp_space, H5P_DEFAULT, (void*)&(detector->fit_params_override_dict.us_amp_sens_num));
+        hsize_t scalar_count[1] = { 1 };
+        hid_t scalar_space = H5Screate_simple(1, scalar_count, nullptr);
+        close_map.push({ scalar_space, H5O_DATASPACE });
+        if (H5Sget_simple_extent_npoints(amp_space) != 1)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        status = _read_h5d<T_real>(amp_id, scalar_space, amp_space, H5P_DEFAULT, (void*)&(detector->fit_params_override_dict.us_amp_sens_num));
         if (status < 0)
         {
-            logW << "Failed reading us_amp_sens_num\n";
+            _close_h5_objects(close_map);
+            return false;
         }
 
         // US_AMPS_UNIT
@@ -5412,14 +6061,20 @@ public:
         amp_space = H5Dget_space(amp_id);
         close_map.push({ amp_space, H5O_DATASPACE });
 
-        hid_t ttype = H5Dget_type(amp_id);
-        close_map.push({ ttype, H5O_DATATYPE });
-        type = H5Tget_native_type(ttype, H5T_DIR_ASCEND);
-        close_map.push({ type, H5O_DATATYPE });
-        status = H5Dread(amp_id, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, (void*)tmp_char);
+        if (H5Sget_simple_extent_npoints(amp_space) != 1)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        hid_t string_memtype = H5Tcopy(H5T_C_S1);
+        H5Tset_size(string_memtype, sizeof(tmp_char) - 1);
+        close_map.push({ string_memtype, H5O_DATATYPE });
+        memset(tmp_char, 0, sizeof(tmp_char));
+        status = H5Dread(amp_id, string_memtype, scalar_space, amp_space, H5P_DEFAULT, tmp_char);
         if (status < 0)
         {
-            logW << "Failed reading us_amp_sens_unit\n";
+            _close_h5_objects(close_map);
+            return false;
         }
         detector->fit_params_override_dict.us_amp_sens_unit = std::string(tmp_char, 255);
         detector->fit_params_override_dict.us_amp_sens_unit.erase(std::remove_if(detector->fit_params_override_dict.us_amp_sens_unit.begin(), detector->fit_params_override_dict.us_amp_sens_unit.end(), ::isspace), detector->fit_params_override_dict.us_amp_sens_unit.end());
@@ -5435,10 +6090,16 @@ public:
         amp_space = H5Dget_space(amp_id);
         close_map.push({ amp_space, H5O_DATASPACE });
 
-        status = _read_h5d<T_real>(amp_id, amp_space, amp_space, H5P_DEFAULT, (void*)&(detector->fit_params_override_dict.ds_amp_sens_num));
+        if (H5Sget_simple_extent_npoints(amp_space) != 1)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        status = _read_h5d<T_real>(amp_id, scalar_space, amp_space, H5P_DEFAULT, (void*)&(detector->fit_params_override_dict.ds_amp_sens_num));
         if (status < 0)
         {
-            logW << "Failed reading ds_amp_sens_num\n";
+            _close_h5_objects(close_map);
+            return false;
         }
 
         // DS_AMPS_UNIT
@@ -5451,14 +6112,17 @@ public:
         amp_space = H5Dget_space(amp_id);
         close_map.push({ amp_space, H5O_DATASPACE });
 
-        hid_t amp_type_id = H5Dget_type(amp_id);
-        close_map.push({ amp_type_id, H5O_DATATYPE });
-        type = H5Tget_native_type(amp_type_id, H5T_DIR_ASCEND);
-        close_map.push({ type, H5O_DATATYPE });
-        status = H5Dread(amp_id, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, (void*)tmp_char);
+        if (H5Sget_simple_extent_npoints(amp_space) != 1)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        memset(tmp_char, 0, sizeof(tmp_char));
+        status = H5Dread(amp_id, string_memtype, scalar_space, amp_space, H5P_DEFAULT, tmp_char);
         if (status < 0)
         {
-            logW << "Failed reading us_amp_sens_unit\n";
+            _close_h5_objects(close_map);
+            return false;
         }
         detector->fit_params_override_dict.ds_amp_sens_unit = std::string(tmp_char,255);
         detector->fit_params_override_dict.ds_amp_sens_unit.erase(std::remove_if(detector->fit_params_override_dict.ds_amp_sens_unit.begin(), detector->fit_params_override_dict.ds_amp_sens_unit.end(), ::isspace), detector->fit_params_override_dict.ds_amp_sens_unit.end());
@@ -5476,6 +6140,13 @@ public:
     bool load_quantification_scalers_gsecars(std::string path, data_struct::Params_Override<T_real> *override_values)
     {
         std::lock_guard<std::mutex> lock(_mutex);
+
+        if (override_values == nullptr)
+        {
+            return false;
+        }
+        override_values->US_IC = 0;
+        override_values->DS_IC = 0;
 
         std::chrono::time_point<std::chrono::system_clock> start, end;
         start = std::chrono::system_clock::now();
@@ -5522,8 +6193,13 @@ public:
         //read in scaler
         hid_t d_space = H5Dget_space(us_ic_id);
         close_map.push({ d_space, H5O_DATASPACE });
+        if (H5Sget_simple_extent_ndims(d_space) != 3)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
         status = H5Sget_simple_extent_dims(d_space, &dims3[0], nullptr);
-        if (status < 0)
+        if (status < 0 || dims3[0] == 0 || dims3[1] == 0 || dims3[2] == 0)
         {
             _close_h5_objects(close_map);
             logE << "getting dataset dims" << "\n";
@@ -5562,7 +6238,7 @@ public:
 
             hid_t name_space = H5Dget_space(ds_ic_id);
             status = H5Sget_simple_extent_dims(name_space, &count[0], nullptr);
-            int name_amt = count[0];
+            const hsize_t name_amt = count[0];
             count[0] = 1;
 
             for (offset[0] = 0; offset[0] < name_amt; offset[0]++)
@@ -5592,6 +6268,10 @@ public:
             if (usIDX == -1 || dsIDX == -1)
             {
                 logW << "Could not find up stream ion or down stream ion chamber indicies\n";
+                _close_h5_objects(close_map);
+                H5Tclose(dtype);
+                H5Sclose(name_space);
+                return false;
             }
 
             for (offset3[0] = 0; offset3[0] < dims3[0]; offset3[0]++)
@@ -5689,27 +6369,46 @@ public:
         close_map.push({ scaler_type, H5O_DATATYPE });
         hid_t scaler_val_space = H5Dget_space(scaler_val_id);
         close_map.push({ scaler_val_space, H5O_DATASPACE });
-        hid_t val_rank = H5Sget_simple_extent_ndims(scaler_val_space);
+        const int val_rank = H5Sget_simple_extent_ndims(scaler_val_space);
+        if (val_rank != 3)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
         val_dims_in.resize(val_rank);
-        H5Sget_simple_extent_dims(scaler_val_space, &val_dims_in[0], NULL);
+        if (H5Sget_simple_extent_dims(scaler_val_space, val_dims_in.data(), NULL) < 0 ||
+            val_dims_in[0] == 0 || val_dims_in[1] == 0 || val_dims_in[2] == 0 ||
+            val_dims_in[0] > std::numeric_limits<size_t>::max() / val_dims_in[1])
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
 
         mem_count[0] = val_dims_in[0];
         mem_count[1] = val_dims_in[1];
         //names
 
-        buffer.resize(val_dims_in[0] * val_dims_in[1]);
+        buffer.resize(static_cast<size_t>(val_dims_in[0] * val_dims_in[1]));
         hid_t mem_space = H5Screate_simple(2, mem_count, mem_count);
         close_map.push({ mem_space, H5O_DATASPACE });
         size_t scaler_cnt = val_dims_in[2];
         val_dims_in[2] = 1;
 
-        float famt = val_dims_in[0] * val_dims_in[1];
+        const double famt = static_cast<double>(val_dims_in[0]) * static_cast<double>(val_dims_in[1]);
 
-        char* tmp_char_arr[255] = { nullptr };
+        hid_t scaler_name_space = H5Dget_space(scaler_name_id);
+        close_map.push({ scaler_name_space, H5O_DATASPACE });
+        if (H5Sget_simple_extent_npoints(scaler_name_space) != static_cast<hssize_t>(scaler_cnt))
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        std::vector<char*> tmp_char_arr(scaler_cnt, nullptr);
         hid_t dtype2 = H5Tcopy(H5T_C_S1);
         H5Tset_size(dtype2, H5T_VARIABLE);
         _global_close_map.push({ dtype2, H5O_DATATYPE });
-        hid_t rstatus = H5Dread(scaler_name_id, dtype2, H5S_ALL, H5S_ALL, H5P_DEFAULT, (void*)tmp_char_arr);
+        hid_t rstatus = H5Dread(scaler_name_id, dtype2, H5S_ALL, H5S_ALL, H5P_DEFAULT, tmp_char_arr.data());
+        bool all_reads_ok = rstatus >= 0;
 
         for (hsize_t i = 0; i < scaler_cnt; i++)
         {
@@ -5719,18 +6418,22 @@ public:
             H5Sselect_hyperslab(scaler_val_space, H5S_SELECT_SET, scaler_offset, NULL, val_dims_in.data(), NULL);
             if (rstatus > -1)
             {
-                std::string read_name = std::string(tmp_char_arr[i]);
+                if (tmp_char_arr[i] == nullptr)
+                {
+                    all_reads_ok = false;
+                    continue;
+                }
+                std::string read_name(tmp_char_arr[i]);
                 read_name.erase(std::remove_if(read_name.begin(), read_name.end(), ::isspace), read_name.end());
                 read_name.erase(std::find(read_name.begin(), read_name.end(), '\0'), read_name.end());
                 std::string out_label = "";
                 std::string beamline = "";
                 bool tmpb;
-                H5free_memory(tmp_char_arr[i]);
                 if (data_struct::Scaler_Lookup::inst()->search_pv(read_name, out_label, tmpb, beamline))
                 {
                     if (out_label == STR_DS_IC)
                     {
-                        status = H5Dread(scaler_val_id, scaler_type, mem_space, scaler_val_space, H5P_DEFAULT, (void*)buffer.data());
+                        status = H5Dread(scaler_val_id, H5T_NATIVE_DOUBLE, mem_space, scaler_val_space, H5P_DEFAULT, buffer.data());
                         override_values->DS_IC = 0.0;
                         if (status > -1)
                         {
@@ -5740,11 +6443,12 @@ public:
                             }
                             override_values->DS_IC /= famt;
                         }
+                        else all_reads_ok = false;
                         //break;
                     }
                     else if (out_label == STR_US_IC)
                     {
-                        status = H5Dread(scaler_val_id, scaler_type, mem_space, scaler_val_space, H5P_DEFAULT, (void*)buffer.data());
+                        status = H5Dread(scaler_val_id, H5T_NATIVE_DOUBLE, mem_space, scaler_val_space, H5P_DEFAULT, buffer.data());
                         override_values->US_IC = 0.0;
                         if (status > -1)
                         {
@@ -5754,11 +6458,12 @@ public:
                             }
                             override_values->US_IC /= famt;
                         }
+                        else all_reads_ok = false;
                         //break;
                     }
                     else if (out_label == STR_SR_CURRENT)
                     {
-                        status = H5Dread(scaler_val_id, scaler_type, mem_space, scaler_val_space, H5P_DEFAULT, (void*)buffer.data());
+                        status = H5Dread(scaler_val_id, H5T_NATIVE_DOUBLE, mem_space, scaler_val_space, H5P_DEFAULT, buffer.data());
                         override_values->sr_current = 0.0;
                         if (status > -1)
                         {
@@ -5768,10 +6473,15 @@ public:
                             }
                             override_values->sr_current /= famt;
                         }
-                        break;
+                        else all_reads_ok = false;
                     }
                 }
             }
+        }
+
+        for (char* name : tmp_char_arr)
+        {
+            if (name != nullptr) H5free_memory(name);
         }
 
         _close_h5_objects(close_map);
@@ -5781,7 +6491,7 @@ public:
         std::chrono::duration<double> elapsed_seconds = end - start;
         logI << "elapsed time: " << elapsed_seconds.count() << "s" << "\n";
 
-        return true;
+        return all_reads_ok;
 
     }
 
@@ -5872,19 +6582,19 @@ public:
                     {
                         if (_open_h5_object(data2_id, H5O_DATASET, close_map, "AcquisitionSettings", hash2_grp_id, false, false))
                         {
-                            hid_t name_type = H5Tcopy(H5T_C_S1);
-                            hid_t status = H5Tset_size(name_type, 255);
-
                             hid_t dspace_id = H5Dget_space(data2_id);
                             close_map.push({ dspace_id, H5O_DATASPACE });
 
                             hid_t mem_name_space = H5Screate_simple(1, &names_cnt[0], &names_cnt[0]);
                             close_map.push({ mem_name_space, H5O_DATASPACE });
 
-                            hid_t scalers_type = H5Dget_type(data2_id);
-                            close_map.push({ scalers_type, H5O_DATATYPE });
-
-                            err = H5Dread(data2_id, scalers_type, mem_name_space, dspace_id, H5P_DEFAULT, acqui_data);
+                            hid_t acquisition_type = H5Tcopy(H5T_C_S1);
+                            H5Tset_size(acquisition_type, sizeof(acqui_data) - 1);
+                            close_map.push({ acquisition_type, H5O_DATATYPE });
+                            memset(acqui_data, 0, sizeof(acqui_data));
+                            err = H5Sget_simple_extent_npoints(dspace_id) == 1
+                                ? H5Dread(data2_id, acquisition_type, mem_name_space, dspace_id, H5P_DEFAULT, acqui_data)
+                                : -1;
                             if (err > -1)
                             {
 
@@ -5947,44 +6657,66 @@ public:
         if (_open_h5_object(detectors_grp_id, H5O_GROUP, close_map, "Detectors", src_maps_grp_id, false, false))
         {
             bool first_save = true;
-            T_real* buffer = nullptr;
             hsize_t nobj = 0;
             H5Gget_num_objs(detectors_grp_id, &nobj);
-            hid_t values_id;
-            hid_t value_space;
-            hid_t mem_space;
-            hid_t names_id;
-            hid_t name_space;
             hid_t mem_name_space = H5Screate_simple(1, &names_cnt[0], &names_cnt[0]);
             close_map.push({ mem_name_space, H5O_DATASPACE });
-            hid_t name_type = H5Tcopy(H5T_C_S1);
-            hid_t status = H5Tset_size(name_type, 255);
+            bool all_reads_ok = true;
 
 
             for (hsize_t i = 0; i < nobj; i++)
             {
                 char str_dset_name[2048] = { 0 };
                 hid_t dsid;
-                hsize_t len = H5Gget_objname_by_idx(detectors_grp_id, i, str_dset_name, 2048);
+                const ssize_t len = H5Gget_objname_by_idx(detectors_grp_id, i, str_dset_name, sizeof(str_dset_name));
+                if (len < 0)
+                {
+                    all_reads_ok = false;
+                    continue;
+                }
                 if (_open_h5_object(dsid, H5O_DATASET, close_map, str_dset_name, detectors_grp_id))
                 {
                     hid_t scaler_space = H5Dget_space(dsid);
                     close_map.push({ scaler_space, H5O_DATASPACE });
-                    hid_t scalers_type = H5Dget_type(dsid);
-                    close_map.push({ scalers_type, H5O_DATATYPE });
+                    if (H5Sget_simple_extent_ndims(scaler_space) != 2)
+                    {
+                        all_reads_ok = false;
+                        continue;
+                    }
+                    hsize_t current_dims[2] = { 0,0 };
+                    if (H5Sget_simple_extent_dims(scaler_space, current_dims, nullptr) < 0 ||
+                        current_dims[0] == 0 || current_dims[1] == 0)
+                    {
+                        all_reads_ok = false;
+                        continue;
+                    }
 
                     if (first_save)
                     {
-                        H5Sget_simple_extent_dims(scaler_space, &scalers_count[0], NULL);
+                        scalers_count[0] = current_dims[0];
+                        scalers_count[1] = current_dims[1];
                         scan_info.meta_info.requested_cols = scalers_count[0];
                         scan_info.meta_info.requested_rows = scalers_count[1];
                         first_save = false;
                     }
+                    else if (current_dims[0] != scalers_count[0] || current_dims[1] != scalers_count[1])
+                    {
+                        all_reads_ok = false;
+                        continue;
+                    }
                     
-                    std::string ename = std::string(str_dset_name, len);
+                    std::string ename(str_dset_name, std::min<size_t>(static_cast<size_t>(len), sizeof(str_dset_name) - 1));
                     scan_info.initialize_scaler_map_with_dims(ename, scalers_count[0], scalers_count[1], false, "");
-                    status = H5Dread(dsid, scalers_type, scaler_space, scaler_space, H5P_DEFAULT, scan_info.scaler_maps[ename]->values.data());
+                    if (_read_h5d<T_real>(dsid, scaler_space, scaler_space, H5P_DEFAULT, scan_info.scaler_maps.at(ename)->values.data()) < 0)
+                    {
+                        all_reads_ok = false;
+                    }
                 }
+            }
+            if (!all_reads_ok)
+            {
+                _close_h5_objects(close_map);
+                return false;
             }
         }
         // pre 2020 version
@@ -5992,9 +6724,13 @@ public:
         {
             hid_t scaler_space = H5Dget_space(detectors_grp_id);
             close_map.push({ scaler_space, H5O_DATASPACE });
-            H5Sget_simple_extent_dims(scaler_space, &scalers_count[0], NULL);
-            hid_t scalers_type = H5Dget_type(detectors_grp_id);
-            close_map.push({ scalers_type, H5O_DATATYPE });
+            if (H5Sget_simple_extent_ndims(scaler_space) != 3 ||
+                H5Sget_simple_extent_dims(scaler_space, scalers_count, NULL) < 0 ||
+                scalers_count[0] == 0 || scalers_count[1] == 0 || scalers_count[2] == 0 || scalers_count[2] > 256)
+            {
+                _close_h5_objects(close_map);
+                return false;
+            }
             hsize_t scaler_amt = scalers_count[2];
             scalers_count[2] = 1;
             mem_count[0] = scalers_count[0];
@@ -6010,19 +6746,44 @@ public:
 
             hid_t ftype = H5Aget_type(attr_detector_names_id);
             hid_t type = H5Tget_native_type(ftype, H5T_DIR_ASCEND);
+            hid_t attr_space = H5Aget_space(attr_detector_names_id);
+            if (ftype < 0 || type < 0 || attr_space < 0 ||
+                H5Sget_simple_extent_npoints(attr_space) != static_cast<hssize_t>(scaler_amt))
+            {
+                if (attr_space >= 0) H5Sclose(attr_space);
+                if (type >= 0) H5Tclose(type);
+                if (ftype >= 0) H5Tclose(ftype);
+                _close_h5_objects(close_map);
+                return false;
+            }
             hid_t error = H5Aread(attr_detector_names_id, type, detector_names);
 
             if (error == 0)
             {
                 for (hsize_t s = 0; s < scaler_amt; s++)
                 {
-                    std::string ename = std::string(detector_names[s], strlen(detector_names[s]));
+                    if (detector_names[s] == nullptr) continue;
+                    std::string ename(detector_names[s]);
                     scan_info.initialize_scaler_map_with_dims(ename, scalers_count[0], scalers_count[1], false, "");
                     scalers_offset[2] = s;
                     H5Sselect_hyperslab(scaler_space, H5S_SELECT_SET, scalers_offset, nullptr, scalers_count, nullptr);
-                    H5Dread(detectors_grp_id, scalers_type, mem_space, scaler_space, H5P_DEFAULT, scan_info.scaler_maps[ename]->values.data());
+                    if (_read_h5d<T_real>(detectors_grp_id, mem_space, scaler_space, H5P_DEFAULT, scan_info.scaler_maps.at(ename)->values.data()) < 0)
+                    {
+                        H5Sclose(attr_space);
+                        H5Tclose(type);
+                        H5Tclose(ftype);
+                        _close_h5_objects(close_map);
+                        return false;
+                    }
                 }
             }
+            for (hsize_t s = 0; s < scaler_amt; ++s)
+            {
+                if (detector_names[s] != nullptr) H5free_memory(detector_names[s]);
+            }
+            H5Sclose(attr_space);
+            H5Tclose(type);
+            H5Tclose(ftype);
         }
 
         if (_open_h5_object(x_id, H5O_DATASET, close_map, "MCA 1", src_maps_grp_id, false, false))
@@ -6110,11 +6871,15 @@ public:
                         close_map.push({ value_type, H5O_DATATYPE });
                         hid_t value_space = H5Dget_space(value_id);
                         close_map.push({ value_space, H5O_DATASPACE });
-                        hid_t val_rank = H5Sget_simple_extent_ndims(value_space);
-                        val_dims_in.resize(val_rank);
-                        H5Sget_simple_extent_dims(value_space, &val_dims_in[0], NULL);
-
-                        hsize_t amt = val_dims_in[0];
+                        const int val_rank = H5Sget_simple_extent_ndims(value_space);
+                        if (val_rank > 0)
+                        {
+                            val_dims_in.resize(static_cast<size_t>(val_rank));
+                            if (H5Sget_simple_extent_dims(value_space, val_dims_in.data(), NULL) < 0)
+                            {
+                                val_dims_in.clear();
+                            }
+                        }
                         //for (hsize_t i = 0; i < amt; i++)
                         //{
                             //Extra_PV epv;
@@ -6260,9 +7025,20 @@ public:
         close_map.push({ scaler_type, H5O_DATATYPE });
         hid_t scaler_val_space = H5Dget_space(scaler_val_id);
         close_map.push({ scaler_val_space, H5O_DATASPACE });
-        hid_t val_rank = H5Sget_simple_extent_ndims(scaler_val_space);
-        val_dims_in.resize(val_rank);
-        H5Sget_simple_extent_dims(scaler_val_space, &val_dims_in[0], NULL);
+        const int val_rank = H5Sget_simple_extent_ndims(scaler_val_space);
+        if (val_rank != 3)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        val_dims_in.resize(3);
+        if (H5Sget_simple_extent_dims(scaler_val_space, val_dims_in.data(), NULL) < 0 ||
+            val_dims_in[0] == 0 || val_dims_in[1] == 0 || val_dims_in[2] == 0 ||
+            val_dims_in[0] > std::numeric_limits<size_t>::max() / val_dims_in[1])
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
 
         mem_count[0] = val_dims_in[0];
         mem_count[1] = val_dims_in[1];
@@ -6281,13 +7057,21 @@ public:
         size_t scaler_cnt = val_dims_in[2];
         val_dims_in[2] = 1;
 
-        char* tmp_char_arr[255] = { nullptr };
+        hid_t scaler_name_space = H5Dget_space(scaler_name_id);
+        close_map.push({ scaler_name_space, H5O_DATASPACE });
+        if (H5Sget_simple_extent_npoints(scaler_name_space) != static_cast<hssize_t>(scaler_cnt))
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
+        std::vector<char*> tmp_char_arr(scaler_cnt, nullptr);
         hid_t dtype2 = H5Tcopy(H5T_C_S1);
         H5Tset_size(dtype2, H5T_VARIABLE);
         _global_close_map.push({ dtype2, H5O_DATATYPE });
 
         H5Sselect_hyperslab(name_space, H5S_SELECT_SET, single_offset, nullptr, single_count, nullptr);
-        status = H5Dread(scaler_name_id, dtype2, H5S_ALL, H5S_ALL, H5P_DEFAULT, (void*)tmp_char_arr);
+        status = H5Dread(scaler_name_id, dtype2, H5S_ALL, H5S_ALL, H5P_DEFAULT, tmp_char_arr.data());
+        bool all_reads_ok = status >= 0;
 
         for (hsize_t i = 0; i < scaler_cnt; i++)
         {
@@ -6298,16 +7082,27 @@ public:
             H5Sselect_hyperslab(scaler_val_space, H5S_SELECT_SET, scaler_offset, NULL, val_dims_in.data(), NULL);
             if (status > -1)
             {
+                if (tmp_char_arr[i] == nullptr)
+                {
+                    all_reads_ok = false;
+                    continue;
+                }
                 ename = std::string(tmp_char_arr[i]);
                 ename.erase(std::remove_if(ename.begin(), ename.end(), ::isspace), ename.end());
                 ename.erase(std::find(ename.begin(), ename.end(), '\0'), ename.end());
-                H5free_memory(tmp_char_arr[i]);
             }
             if (ename.length() > 0)
             {
                 scan_info.initialize_scaler_map_with_dims(ename, val_dims_in[1], val_dims_in[0], false, "cts");
-                _read_h5d<T_real>(scaler_val_id, mem_space, scaler_val_space, H5P_DEFAULT, scan_info.scaler_maps[ename]->values.data());
+                if (_read_h5d<T_real>(scaler_val_id, mem_space, scaler_val_space, H5P_DEFAULT, scan_info.scaler_maps.at(ename)->values.data()) < 0)
+                {
+                    all_reads_ok = false;
+                }
             }
+        }
+        for (char* name : tmp_char_arr)
+        {
+            if (name != nullptr) H5free_memory(name);
         }
 
 
@@ -6338,41 +7133,49 @@ public:
             // load attributes from this folder
             int na = H5Aget_num_attrs(tmp_id);
 
-            std::vector<double> ddata(10);
-            std::vector<long> ldata(10);
-
             for (int i = 0; i < na; i++)
             {
-                char* adata[25];
-                for (int a = 0; a < 25; a++)
-                {
-                    adata[a] = nullptr;
-                }
                 hid_t aid = H5Aopen_idx(tmp_id, (unsigned int)i);
+                if (aid < 0)
+                {
+                    all_reads_ok = false;
+                    continue;
+                }
 
-                char buf[1000];
-                ssize_t len = H5Aget_name(aid, 1000, buf);
+                const ssize_t name_len = H5Aget_name(aid, 0, nullptr);
+                if (name_len < 0)
+                {
+                    H5Aclose(aid);
+                    all_reads_ok = false;
+                    continue;
+                }
+                std::vector<char> attr_name(static_cast<size_t>(name_len) + 1, '\0');
+                if (H5Aget_name(aid, attr_name.size(), attr_name.data()) < 0)
+                {
+                    H5Aclose(aid);
+                    all_reads_ok = false;
+                    continue;
+                }
                 data_struct::Extra_PV e_pv;
-                e_pv.name = std::string(buf, len);
+                e_pv.name.assign(attr_name.data(), static_cast<size_t>(name_len));
 
                 hid_t atype = H5Aget_type(aid);
                 hid_t ntype = H5Tget_native_type(atype, H5T_DIR_ASCEND);
-                //hid_t aspece = H5Aget_space(aid);
+                hid_t aspace = H5Aget_space(aid);
+                const hssize_t attr_count = aspace >= 0 ? H5Sget_simple_extent_npoints(aspace) : -1;
                 H5T_class_t type_class = H5Tget_class(atype);
                 //if (type_class == H5T_STRING)
                 if (H5Tis_variable_str(atype) > 0)
                 {
-                    if (H5Aread(aid, ntype, &adata) > -1)
+                    std::vector<char*> adata(attr_count > 0 ? static_cast<size_t>(attr_count) : 0, nullptr);
+                    if (!adata.empty() && H5Aread(aid, ntype, adata.data()) > -1 && adata[0] != nullptr)
                     {
                         e_pv.value = std::string(adata[0]);
                     }
-                    for (int q = 0; q < 25; q++)
+                    else all_reads_ok = false;
+                    for (char* value : adata)
                     {
-                        if (adata[q] != nullptr)
-                        {
-                            H5free_memory(adata[q]);
-                            adata[q] = nullptr;
-                        }
+                        if (value != nullptr) H5free_memory(value);
                     }
                 }
                 else if (type_class == H5T_ARRAY)
@@ -6381,23 +7184,29 @@ public:
                 }
                 else if (type_class == H5T_FLOAT)
                 {
-                    if (H5Aread(aid, H5T_NATIVE_DOUBLE, (void*)ddata.data()) > -1)
+                    std::vector<double> ddata(attr_count > 0 ? static_cast<size_t>(attr_count) : 0);
+                    if (!ddata.empty() && H5Aread(aid, H5T_NATIVE_DOUBLE, ddata.data()) > -1)
                     {
                         e_pv.value = std::to_string(ddata[0]);
                     }
+                    else all_reads_ok = false;
                 }
                 else if (type_class == H5T_INTEGER)
                 {
-                    if (H5Aread(aid, H5T_NATIVE_LONG, (void*)ldata.data()) > -1)
+                    std::vector<long> ldata(attr_count > 0 ? static_cast<size_t>(attr_count) : 0);
+                    if (!ldata.empty() && H5Aread(aid, H5T_NATIVE_LONG, ldata.data()) > -1)
                     {
                         e_pv.value = std::to_string(ldata[0]);
                     }
+                    else all_reads_ok = false;
                 }
 
 
                 scan_info.extra_pvs.push_back(e_pv);
 
                 H5Tclose(atype);
+                H5Tclose(ntype);
+                H5Sclose(aspace);
                 H5Aclose(aid);
             }
         }
@@ -6409,7 +7218,7 @@ public:
         std::chrono::duration<double> elapsed_seconds = end - start;
         logI << "elapsed time: " << elapsed_seconds.count() << "s" << "\n";
 
-        return true;
+        return all_reads_ok;
     }
 
     //-----------------------------------------------------------------------------
@@ -6448,12 +7257,17 @@ public:
     bool save_spectra_volume(const std::string path, data_struct::Spectra_Volume<T_real>* spectra_volume, const std::string &scan_type, size_t row_idx_start=0, int row_idx_end=-1, size_t col_idx_start=0, int col_idx_end=-1)
     {
         std::lock_guard<std::mutex> lock(_mutex);
-
-
+        Global_Close_Scope close_scope(_global_close_map);
 
         if (_cur_file_id < 0)
         {
             logE << "hdf5 file was never initialized. Call start_save_seq() before this function." << "\n";
+            return false;
+        }
+        if (spectra_volume == nullptr || spectra_volume->rows() == 0 || spectra_volume->cols() == 0 ||
+            spectra_volume->samples_size() == 0)
+        {
+            logE << "Cannot save a null or empty spectra volume\n";
             return false;
         }
 
@@ -6468,22 +7282,17 @@ public:
         hsize_t chunk_dims[3] = { 1,1,1 };
         hsize_t chunk_dims_times[2] = { 1,1 };
         hsize_t dims_out[3] = { 1,1,1 };
-        hsize_t maxdims[3] = { H5S_UNLIMITED, H5S_UNLIMITED, H5S_UNLIMITED };
         hsize_t offset[3] = { 0,0,0 };
         hsize_t count[3] = { 1,1,1 };
         hsize_t dims_time_out[2] = { 0,0 };
         hsize_t offset_time[2] = { 0,0 };
         hsize_t count_time[2] = { 0,0 };
-        hsize_t tmp_dims[3] = { 0,0,0 };
-
-        if (row_idx_end < (int)row_idx_start || (size_t)row_idx_end > spectra_volume->rows() - 1)
-        {
-            row_idx_end = spectra_volume->rows();
-        }
-        if (col_idx_end < (int)col_idx_start || (size_t)col_idx_end > spectra_volume->cols() - 1)
-        {
-            col_idx_end = spectra_volume->cols();
-        }
+        row_idx_start = std::min(row_idx_start, spectra_volume->rows());
+        col_idx_start = std::min(col_idx_start, spectra_volume->cols());
+        if (row_idx_end < 0 || static_cast<size_t>(row_idx_end) < row_idx_start || static_cast<size_t>(row_idx_end) > spectra_volume->rows())
+            row_idx_end = static_cast<int>(spectra_volume->rows());
+        if (col_idx_end < 0 || static_cast<size_t>(col_idx_end) < col_idx_start || static_cast<size_t>(col_idx_end) > spectra_volume->cols())
+            col_idx_end = static_cast<int>(spectra_volume->cols());
 
         //get one element
         //data_struct::Fit_Element_Map* element;
@@ -6513,8 +7322,10 @@ public:
         count_time[0] = 1;
         count_time[1] = 1;
 
-        _create_memory_space(3, count, memoryspace_id);
-        _create_memory_space(2, count_time, memoryspace_time_id);
+        if (!_create_memory_space(3, count, memoryspace_id) || !_create_memory_space(2, count_time, memoryspace_time_id))
+        {
+            return false;
+        }
 
         H5Sselect_hyperslab(memoryspace_id, H5S_SELECT_SET, offset, nullptr, count, nullptr);
 
@@ -6560,6 +7371,7 @@ public:
 
         H5Sselect_hyperslab(memoryspace_time_id, H5S_SELECT_SET, offset_time, nullptr, count_time, nullptr);
 
+        bool all_writes_ok = true;
         T_real real_time;
         T_real life_time;
         T_real in_cnt;
@@ -6579,6 +7391,7 @@ public:
                 if (status < 0)
                 {
                     logE << " H5Dwrite failed to write spectra\n";
+                    all_writes_ok = false;
                 }
 
                 H5Sselect_hyperslab(dataspace_rt_id, H5S_SELECT_SET, offset_time, nullptr, count_time, nullptr);
@@ -6594,21 +7407,25 @@ public:
                 if (status < 0)
                 {
                     logE << " H5Dwrite failed to write " << STR_ELAPSED_REAL_TIME << "\n";
+                    all_writes_ok = false;
                 }
                 status = _write_h5d<T_real>(dset_lt_id, memoryspace_time_id, dataspace_lt_id, H5P_DEFAULT, (void*)&life_time);
                 if (status < 0)
                 {
                     logE << " H5Dwrite failed to write " << STR_ELAPSED_LIVE_TIME << "\n";
+                    all_writes_ok = false;
                 }
                 status = _write_h5d<T_real>(incnt_dset_id, memoryspace_time_id, dataspace_incr_id, H5P_DEFAULT, (void*)&in_cnt);
                 if (status < 0)
                 {
                     logE << " H5Dwrite failed to write " << STR_INPUT_COUNTS << "\n";
+                    all_writes_ok = false;
                 }
                 status = _write_h5d<T_real>(outcnt_dset_id, memoryspace_time_id, dataspace_ocr_id, H5P_DEFAULT, (void*)&out_cnt);
                 if (status < 0)
                 {
                     logE << " H5Dwrite failed to write " << STR_OUTPUT_COUNTS << "\n";
+                    all_writes_ok = false;
                 }
             }
         }
@@ -6620,8 +7437,12 @@ public:
 
         //save integrated spectra
         data_struct::Spectra<T_real> spectra = spectra_volume->integrate();
+        if (spectra.size() == 0)
+        {
+            return false;
+        }
         count[0] = spectra.size();
-        _create_memory_space(1, count, memoryspace_id);
+        if (!_create_memory_space(1, count, memoryspace_id)) return false;
         if (false == _open_h5_dataset<T_real>(STR_SPECTRA, int_spec_grp_id, 1, count, count, dset_id, dataspace_id))
         {
             return false;
@@ -6632,6 +7453,7 @@ public:
         if (status < 0)
         {
             logE << " H5Dwrite failed to write " << STR_INT_SPEC << "/" << STR_SPECTRA << "\n";
+            all_writes_ok = false;
         }
 
         if(scan_type == STR_SCAN_TYPE_POLAR_XANES)
@@ -6641,6 +7463,10 @@ public:
             data_struct::Spectra<T_real> rhcp_spectra;
             if(spectra_volume->integrate_polar(lhcp_spectra, rhcp_spectra))
             {
+                if (lhcp_spectra.size() == 0 || lhcp_spectra.size() != rhcp_spectra.size())
+                {
+                    return false;
+                }
                 hid_t lhcp_dset_id, rhcp_dset_id;
                 hid_t lhcp_space_id, rhcp_space_id;
                 count[0] = lhcp_spectra.size();
@@ -6656,11 +7482,13 @@ public:
                     if (status < 0)
                     {
                         logE << " H5Dwrite failed to write left polarity int spectra" << STR_INT_SPEC << "/" << STR_LHCP_SPECTRA << "\n";
+                        all_writes_ok = false;
                     }
                     status = _write_h5d<T_real>(rhcp_dset_id, memoryspace_id, rhcp_space_id, H5P_DEFAULT, (void*)&rhcp_spectra[0]);
                     if (status < 0)
                     {
                         logE << " H5Dwrite failed to write right polarity int spectra " << STR_INT_SPEC << "/" << STR_RHCP_SPECTRA << "\n";
+                        all_writes_ok = false;
                     }
                 }
             }
@@ -6679,6 +7507,7 @@ public:
         if (status < 0)
         {
             logE << " H5Dwrite failed to write " << STR_INT_SPEC << "/" << STR_ELAPSED_REAL_TIME << "\n";
+            all_writes_ok = false;
         }
 
         //save life_time
@@ -6691,6 +7520,7 @@ public:
         if (status < 0)
         {
             logE << " H5Dwrite failed to write " << STR_INT_SPEC << "/" << STR_ELAPSED_LIVE_TIME << "\n";
+            all_writes_ok = false;
         }
 
         //save input_counts
@@ -6703,6 +7533,7 @@ public:
         if (status < 0)
         {
             logE << " H5Dwrite failed to write " << STR_INT_SPEC << "/" << STR_INPUT_COUNTS << "\n";
+            all_writes_ok = false;
         }
 
         //save output_counts
@@ -6715,6 +7546,7 @@ public:
         if (status < 0)
         {
             logE << " H5Dwrite failed to write " << STR_INT_SPEC << "/" << STR_OUTPUT_COUNTS << "\n";
+            all_writes_ok = false;
         }
 
         //save file version
@@ -6727,15 +7559,15 @@ public:
         if (status < 0)
         {
             logE << " H5Dwrite failed to write " << STR_MAPS << "/" << STR_VERSION << "\n";
+            all_writes_ok = false;
         }
-        _close_h5_objects(_global_close_map);
 
         end = std::chrono::system_clock::now();
         std::chrono::duration<double> elapsed_seconds = end - start;
 
         logI << "elapsed time: " << elapsed_seconds.count() << "s" << "\n";
 
-        return true;
+        return all_writes_ok;
 
     }
 
@@ -6746,9 +7578,15 @@ public:
     {
 
         std::lock_guard<std::mutex> lock(_mutex);
+        Global_Close_Scope close_scope(_global_close_map);
         if (_cur_file_id < 0)
         {
             logE << "hdf5 file was never initialized. Call start_save_seq() before this function." << "\n";
+            return false;
+        }
+        if (spectra_size <= 0)
+        {
+            logE << "spectra_size must be positive when saving energy calibration\n";
             return false;
         }
 
@@ -6771,7 +7609,7 @@ public:
         }
 
         count[0] = ev.size();
-        _create_memory_space(1, count, memoryspace_id);
+        if (!_create_memory_space(1, count, memoryspace_id)) return false;
 
         if (false == _open_h5_dataset<T_real>(STR_ENERGY, spec_grp_id, 1, count, count, dset_id, dataspace_id))
         {
@@ -6781,6 +7619,7 @@ public:
         if (status < 0)
         {
             logE << " H5Dwrite failed to write " << STR_ENERGY << "\n";
+            return false;
         }
 
         // save energy calibration
@@ -6790,13 +7629,14 @@ public:
             return false;
         }
         count[0] = 1;
-        _create_memory_space(1, count, memoryspace_id);
+        if (!_create_memory_space(1, count, memoryspace_id)) return false;
         offset[0] = 0;
         H5Sselect_hyperslab(dataspace_id, H5S_SELECT_SET, offset, nullptr, count, nullptr);
         status = _write_h5d<T_real>(dset_id, memoryspace_id, dataspace_id, H5P_DEFAULT, (void*)&energy_offset);
         if (status < 0)
         {
             logE << " H5Dwrite failed to write energy offset\n";
+            return false;
         }
         offset[0] = 1;
         H5Sselect_hyperslab(dataspace_id, H5S_SELECT_SET, offset, nullptr, count, nullptr);
@@ -6804,6 +7644,7 @@ public:
         if (status < 0)
         {
             logE << " H5Dwrite failed to write energy slope\n";
+            return false;
         }
         offset[0] = 2;
         H5Sselect_hyperslab(dataspace_id, H5S_SELECT_SET, offset, nullptr, count, nullptr);
@@ -6811,10 +7652,8 @@ public:
         if (status < 0)
         {
             logE << " H5Dwrite failed to write energy quad\n";
+            return false;
         }
-
-
-        _close_h5_objects(_global_close_map);
 
         return true;
     }
@@ -6830,12 +7669,16 @@ public:
         [[maybe_unused]] int col_idx_end = -1)
     {
         std::lock_guard<std::mutex> lock(_mutex);
-
-
+        Global_Close_Scope close_scope(_global_close_map);
 
         if (_cur_file_id < 0)
         {
             logE << "hdf5 file was never initialized. Call start_save_seq() before this function." << "\n";
+            return false;
+        }
+        if (element_counts == nullptr || element_counts->empty())
+        {
+            logE << "No element fit maps were supplied\n";
             return false;
         }
 
@@ -6867,6 +7710,21 @@ public:
             }
         }
 
+        if (dims_out[1] == 0 || dims_out[2] == 0)
+        {
+            logE << "Element fit maps must have non-zero rows and columns\n";
+            return false;
+        }
+        for (const auto& entry : *element_counts)
+        {
+            if (static_cast<hsize_t>(entry.second.rows()) != dims_out[1] ||
+                static_cast<hsize_t>(entry.second.cols()) != dims_out[2])
+            {
+                logE << "Element fit map " << entry.first << " has inconsistent dimensions\n";
+                return false;
+            }
+        }
+
         //H5T_FLOAT
 
         dims_out[0] = element_counts->size();
@@ -6887,8 +7745,8 @@ public:
         _global_close_map.push({memtype, H5O_DATATYPE});
         status = H5Tset_size(memtype, 255);
 
-        _create_memory_space(1, count_3d, dataspace_ch_off_id);
-        _create_memory_space(3, count_3d, memoryspace);
+        if (!_create_memory_space(1, count_3d, dataspace_ch_off_id) ||
+            !_create_memory_space(3, count_3d, memoryspace)) return false;
 
         if (false == _open_or_create_group(STR_MAPS, _cur_file_id, maps_grp_id))
         {
@@ -6980,7 +7838,8 @@ public:
 
         //H5Sselect_hyperslab (memoryspace, H5S_SELECT_SET, offset_3d, nullptr, count_3d, nullptr);
 
-        int i = 0;
+        hsize_t i = 0;
+        bool write_ok = true;
         //save by element Z order
         //for(const auto& iter : *element_counts)
         std::string units = "cts/s";
@@ -7004,6 +7863,7 @@ public:
             if (status < 0)
             {
                 logE << " H5Dwrite failed to write " << STR_CHANNEL_NAMES << " at row " << i << "\n";
+                write_ok = false;
             }
 
             for (int z = 0; z < 256; z++)
@@ -7018,6 +7878,7 @@ public:
             if (status < 0)
             {
                 logE << " H5Dwrite failed to write " << STR_CHANNEL_UNITS << " at row " << i << "\n";
+                write_ok = false;
             }
             H5Sselect_hyperslab(dataspace_id, H5S_SELECT_SET, offset_3d, nullptr, chunk_dims, nullptr);
 
@@ -7025,12 +7886,11 @@ public:
             if (status < 0)
             {
                 logE << " H5Dwrite failed to write " << STR_COUNTS_PER_SEC << " at row " << i << "\n";
+                write_ok = false;
             }
 
             i++;
         }
-
-        _close_h5_objects(_global_close_map);
 
         end = std::chrono::system_clock::now();
         std::chrono::duration<double> elapsed_seconds = end - start;
@@ -7038,7 +7898,7 @@ public:
         logI << "elapsed time: " << elapsed_seconds.count() << "s" << "\n";
 
 
-        return true;
+        return write_ok;
 
     }
 
@@ -7048,10 +7908,18 @@ public:
     bool save_fitted_int_spectra(const std::string path, const data_struct::Spectra<T_real>& spectra, const data_struct::Range& range, const data_struct::Spectra<T_real>& background, const size_t save_spectra_size)
     {
         std::lock_guard<std::mutex> lock(_mutex);
+        Global_Close_Scope close_scope(_global_close_map);
 
         if (_cur_file_id < 0)
         {
             logE << "hdf5 file was never initialized. Call start_save_seq() before this function." << "\n";
+            return false;
+        }
+        if (save_spectra_size == 0 || range.max < range.min ||
+            range.max >= save_spectra_size || range.count() > static_cast<size_t>(spectra.size()) ||
+            range.count() > static_cast<size_t>(background.size()))
+        {
+            logE << "Invalid fitted integrated spectra range or buffer size\n";
             return false;
         }
 
@@ -7072,7 +7940,7 @@ public:
         data_struct::ArrayTr<T_real>   save_background;
         save_background.setZero(save_spectra_size);
 
-        int j = 0;
+        size_t j = 0;
         for (size_t i = range.min; i <= range.max; i++)
         {
             if (std::isfinite(spectra[j]))
@@ -7086,7 +7954,7 @@ public:
             j++;
         }
 
-        _create_memory_space(1, count, memoryspace_id);
+        if (!_create_memory_space(1, count, memoryspace_id)) return false;
 
         // save spectra
         if (false == _open_h5_dataset<T_real>(dset_name, _cur_file_id, 1, count, count, dset_id, dataspace_id))
@@ -7112,8 +7980,6 @@ public:
             ret_val = false;
         }
 
-        _close_h5_objects(_global_close_map);
-
         end = std::chrono::system_clock::now();
         std::chrono::duration<double> elapsed_seconds = end - start;
 
@@ -7130,10 +7996,17 @@ public:
                             const data_struct::Spectra<T_real>& fit_int_background)
     {
         std::lock_guard<std::mutex> lock(_mutex);
+        Global_Close_Scope close_scope(_global_close_map);
 
         if (_cur_file_id < 0)
         {
             logE << "hdf5 file was never initialized. Call start_save_seq() before this function." << "\n";
+            return false;
+        }
+        if (max_spectra.size() <= 0 || max_spectra.size() != max_10_spectra.size() ||
+            range.max < range.min || range.count() > static_cast<size_t>(fit_int_background.size()))
+        {
+            logE << "Invalid max-spectrum buffers or fitted background range\n";
             return false;
         }
 
@@ -7147,7 +8020,7 @@ public:
         hsize_t count[1] = { 1 };
         count[0] = max_spectra.size();
 
-        _create_memory_space(1, count, memoryspace_id);
+        if (!_create_memory_space(1, count, memoryspace_id)) return false;
 
         if (false == _open_or_create_group(STR_MAPS, _cur_file_id, maps_grp_id))
         {
@@ -7183,8 +8056,6 @@ public:
             ret_val = false;
         }
 
-        _close_h5_objects(_global_close_map);
-
         end = std::chrono::system_clock::now();
         std::chrono::duration<double> elapsed_seconds = end - start;
 
@@ -7199,6 +8070,7 @@ public:
     {
 
         std::lock_guard<std::mutex> lock(_mutex);
+        Global_Close_Scope close_scope(_global_close_map);
 
         std::chrono::time_point<std::chrono::system_clock> start, end;
         start = std::chrono::system_clock::now();
@@ -7223,6 +8095,11 @@ public:
             logE << "hdf5 file was never initialized. Call start_save_seq() before this function." << "\n";
             return false;
         }
+        if (detector == nullptr)
+        {
+            logE << "Cannot save quantification from a null detector\n";
+            return false;
+        }
 
 
         offset[0] = 0;
@@ -7238,15 +8115,19 @@ public:
         }
 
         filetype = H5Tcopy(H5T_FORTRAN_S1);
-        H5Tset_size(filetype, 256);
+        if (filetype < 0 || H5Tset_size(filetype, 256) < 0) return false;
+        _global_close_map.push({filetype, H5O_DATATYPE});
         memtype = H5Tcopy(H5T_C_S1);
-        status = H5Tset_size(memtype, 255);
+        if (memtype < 0 || H5Tset_size(memtype, 255) < 0) return false;
+        _global_close_map.push({memtype, H5O_DATATYPE});
 
 
         filetype_label = H5Tcopy(H5T_FORTRAN_S1);
-        H5Tset_size(filetype_label, 50);
+        if (filetype_label < 0 || H5Tset_size(filetype_label, 50) < 0) return false;
+        _global_close_map.push({filetype_label, H5O_DATATYPE});
         memtype_label = H5Tcopy(H5T_C_S1);
-        status = H5Tset_size(memtype_label, 50);
+        if (memtype_label < 0 || H5Tset_size(memtype_label, 50) < 0) return false;
+        _global_close_map.push({memtype_label, H5O_DATATYPE});
 
 
         //--                        save calibration curve                  --
@@ -7307,7 +8188,8 @@ public:
             {
                 return false;
             }
-            size_t quant_size = detector->quantification_standards.size();
+            if (detector->quantification_standards.size() > static_cast<size_t>(std::numeric_limits<int>::max())) return false;
+            int quant_size = static_cast<int>(detector->quantification_standards.size());
             status = H5Dwrite(count_dset_id, H5T_NATIVE_INT, memoryspace1_id, count_dataspace_id, H5P_DEFAULT, (void*)&quant_size);
             if (status < 0)
             {
@@ -7671,6 +8553,13 @@ public:
                             calibration_curve_labels.push_back(name);
                         }
 
+                        if (calibration_curve.size() > static_cast<size_t>(q_dims_out[1]))
+                        {
+                            logE << "Calibration curve exceeds the on-disk curve size\n";
+                            return false;
+                        }
+                        calibration_curve.resize(static_cast<size_t>(q_dims_out[1]), T_real(0));
+
                         offset[0] = j;
                         offset[1] = 0;
 
@@ -7726,10 +8615,20 @@ public:
                     prop_ok = _open_h5_dataset<T_real>(e_gen_props, q_fit_grp_id, 2, e_count, e_count, e_prop_id, e_prop_dataspace_id);
                     if (index_ok && name_ok && prop_ok)
                     {
+                        const char property_names[10][50] = {
+                            "weight", "absorption", "transmission_Be", "transmission_Ge", "yield",
+                            "transmission_through_Si_detector", "transmission_through_air", "Z",
+                            "e_cal_ratio", "calib_curve_val"
+                        };
                         int c = 0;
                         // proc_type          quant_scaler      element    quant_prop
                         for (auto& element_itr : all_elements[qitr.first][quant_scaler_itr.first])
                         {
+                            if (element_itr.second == nullptr)
+                            {
+                                logE << "Null element quantification entry for " << element_itr.first << "\n";
+                                return false;
+                            }
 
                             char label[50] = { 0 };
                             element_itr.first.copy(&label[0], 49);
@@ -7749,7 +8648,7 @@ public:
                             // save properties 
                             p_offset[0] = 0;
                             status = H5Sselect_hyperslab(e_name_dataspace_id, H5S_SELECT_SET, p_offset, nullptr, p_count, nullptr);
-                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, (void*)"weight");
+                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, property_names[0]);
                             if (status < 0)
                             {
                                 logE << "failed to write prop name\n";
@@ -7757,7 +8656,7 @@ public:
 
                             e_offset[1] = 0;
                             status = H5Sselect_hyperslab(e_prop_dataspace_id, H5S_SELECT_SET, e_offset, nullptr, e_count, nullptr);
-                            status = H5Dwrite(e_prop_id, H5T_NATIVE_DOUBLE, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->weight));
+                            status = _write_h5d<T_real>(e_prop_id, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->weight));
                             if (status < 0)
                             {
                                 logE << "failed to write prop value\n";
@@ -7767,7 +8666,7 @@ public:
                             // 
                             p_offset[0] = 1;
                             status = H5Sselect_hyperslab(e_name_dataspace_id, H5S_SELECT_SET, p_offset, nullptr, p_count, nullptr);
-                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, (void*)"absorption");
+                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, property_names[1]);
                             if (status < 0)
                             {
                                 logE << "failed to write prop name\n";
@@ -7775,7 +8674,7 @@ public:
 
                             e_offset[1] = 1;
                             status = H5Sselect_hyperslab(e_prop_dataspace_id, H5S_SELECT_SET, e_offset, nullptr, e_count, nullptr);
-                            status = H5Dwrite(e_prop_id, H5T_NATIVE_DOUBLE, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->absorption));
+                            status = _write_h5d<T_real>(e_prop_id, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->absorption));
                             if (status < 0)
                             {
                                 logE << "failed to write prop value\n";
@@ -7784,7 +8683,7 @@ public:
                             // 
                             p_offset[0] = 2;
                             status = H5Sselect_hyperslab(e_name_dataspace_id, H5S_SELECT_SET, p_offset, nullptr, p_count, nullptr);
-                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, (void*)"transmission_Be");
+                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, property_names[2]);
                             if (status < 0)
                             {
                                 logE << "failed to write prop name\n";
@@ -7792,7 +8691,7 @@ public:
 
                             e_offset[1] = 2;
                             status = H5Sselect_hyperslab(e_prop_dataspace_id, H5S_SELECT_SET, e_offset, nullptr, e_count, nullptr);
-                            status = H5Dwrite(e_prop_id, H5T_NATIVE_DOUBLE, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->transmission_Be));
+                            status = _write_h5d<T_real>(e_prop_id, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->transmission_Be));
                             if (status < 0)
                             {
                                 logE << "failed to write prop value\n";
@@ -7801,7 +8700,7 @@ public:
                             // 
                             p_offset[0] = 3;
                             status = H5Sselect_hyperslab(e_name_dataspace_id, H5S_SELECT_SET, p_offset, nullptr, p_count, nullptr);
-                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, (void*)"transmission_Ge");
+                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, property_names[3]);
                             if (status < 0)
                             {
                                 logE << "failed to write prop name\n";
@@ -7809,7 +8708,7 @@ public:
 
                             e_offset[1] = 3;
                             status = H5Sselect_hyperslab(e_prop_dataspace_id, H5S_SELECT_SET, e_offset, nullptr, e_count, nullptr);
-                            status = H5Dwrite(e_prop_id, H5T_NATIVE_DOUBLE, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->transmission_Ge));
+                            status = _write_h5d<T_real>(e_prop_id, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->transmission_Ge));
                             if (status < 0)
                             {
                                 logE << "failed to write prop value\n";
@@ -7818,7 +8717,7 @@ public:
                             // 
                             p_offset[0] = 4;
                             status = H5Sselect_hyperslab(e_name_dataspace_id, H5S_SELECT_SET, p_offset, nullptr, p_count, nullptr);
-                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, (void*)"yield");
+                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, property_names[4]);
                             if (status < 0)
                             {
                                 logE << "failed to write prop name\n";
@@ -7826,7 +8725,7 @@ public:
 
                             e_offset[1] = 4;
                             status = H5Sselect_hyperslab(e_prop_dataspace_id, H5S_SELECT_SET, e_offset, nullptr, e_count, nullptr);
-                            status = H5Dwrite(e_prop_id, H5T_NATIVE_DOUBLE, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->yield));
+                            status = _write_h5d<T_real>(e_prop_id, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->yield));
                             if (status < 0)
                             {
                                 logE << "failed to write prop value\n";
@@ -7835,7 +8734,7 @@ public:
                             // 
                             p_offset[0] = 5;
                             status = H5Sselect_hyperslab(e_name_dataspace_id, H5S_SELECT_SET, p_offset, nullptr, p_count, nullptr);
-                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, (void*)"transmission_through_Si_detector");
+                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, property_names[5]);
                             if (status < 0)
                             {
                                 logE << "failed to write prop name\n";
@@ -7843,7 +8742,7 @@ public:
 
                             e_offset[1] = 5;
                             status = H5Sselect_hyperslab(e_prop_dataspace_id, H5S_SELECT_SET, e_offset, nullptr, e_count, nullptr);
-                            status = H5Dwrite(e_prop_id, H5T_NATIVE_DOUBLE, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->transmission_through_Si_detector));
+                            status = _write_h5d<T_real>(e_prop_id, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->transmission_through_Si_detector));
                             if (status < 0)
                             {
                                 logE << "failed to write prop value\n";
@@ -7852,7 +8751,7 @@ public:
                             // 
                             p_offset[0] = 6;
                             status = H5Sselect_hyperslab(e_name_dataspace_id, H5S_SELECT_SET, p_offset, nullptr, p_count, nullptr);
-                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, (void*)"transmission_through_air");
+                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, property_names[6]);
                             if (status < 0)
                             {
                                 logE << "failed to write prop name\n";
@@ -7860,7 +8759,7 @@ public:
 
                             e_offset[1] = 6;
                             status = H5Sselect_hyperslab(e_prop_dataspace_id, H5S_SELECT_SET, e_offset, nullptr, e_count, nullptr);
-                            status = H5Dwrite(e_prop_id, H5T_NATIVE_DOUBLE, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->transmission_through_air));
+                            status = _write_h5d<T_real>(e_prop_id, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->transmission_through_air));
                             if (status < 0)
                             {
                                 logE << "failed to write prop value\n";
@@ -7869,7 +8768,7 @@ public:
                             // 
                             p_offset[0] = 7;
                             status = H5Sselect_hyperslab(e_name_dataspace_id, H5S_SELECT_SET, p_offset, nullptr, p_count, nullptr);
-                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, (void*)"Z");
+                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, property_names[7]);
                             if (status < 0)
                             {
                                 logE << "failed to write prop name\n";
@@ -7886,7 +8785,7 @@ public:
                             // 
                             p_offset[0] = 8;
                             status = H5Sselect_hyperslab(e_name_dataspace_id, H5S_SELECT_SET, p_offset, nullptr, p_count, nullptr);
-                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, (void*)"e_cal_ratio");
+                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, property_names[8]);
                             if (status < 0)
                             {
                                 logE << "failed to write prop name\n";
@@ -7894,7 +8793,7 @@ public:
 
                             e_offset[1] = 8;
                             status = H5Sselect_hyperslab(e_prop_dataspace_id, H5S_SELECT_SET, e_offset, nullptr, e_count, nullptr);
-                            status = H5Dwrite(e_prop_id, H5T_NATIVE_DOUBLE, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->e_cal_ratio));
+                            status = _write_h5d<T_real>(e_prop_id, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->e_cal_ratio));
                             if (status < 0)
                             {
                                 logE << "failed to write prop value\n";
@@ -7903,7 +8802,7 @@ public:
                             // 
                             p_offset[0] = 9;
                             status = H5Sselect_hyperslab(e_name_dataspace_id, H5S_SELECT_SET, p_offset, nullptr, p_count, nullptr);
-                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, (void*)"calib_curve_val");
+                            status = H5Dwrite(e_name_id, memtype_label, q_memoryspace_label_id, e_name_dataspace_id, H5P_DEFAULT, property_names[9]);
                             if (status < 0)
                             {
                                 logE << "failed to write prop name\n";
@@ -7911,7 +8810,7 @@ public:
 
                             e_offset[1] = 9;
                             status = H5Sselect_hyperslab(e_prop_dataspace_id, H5S_SELECT_SET, e_offset, nullptr, e_count, nullptr);
-                            status = H5Dwrite(e_prop_id, H5T_NATIVE_DOUBLE, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->calib_curve_val));
+                            status = _write_h5d<T_real>(e_prop_id, q_memoryspace_label_id, e_prop_dataspace_id, H5P_DEFAULT, (void*)&(element_itr.second->calib_curve_val));
                             if (status < 0)
                             {
                                 logE << "failed to write prop value\n";
@@ -7924,8 +8823,6 @@ public:
                 }
             }
         }
-
-        _close_h5_objects(_global_close_map);
 
         end = std::chrono::system_clock::now();
         std::chrono::duration<double> elapsed_seconds = end - start;
@@ -7947,6 +8844,7 @@ public:
     {
 
         std::lock_guard<std::mutex> lock(_mutex);
+        Global_Close_Scope close_scope(_global_close_map);
         std::chrono::time_point<std::chrono::system_clock> start, end;
         start = std::chrono::system_clock::now();
 
@@ -7969,9 +8867,11 @@ public:
             return false;
         }
         
-        _save_scan_meta_data(scan_grp_id, &(scan_info.meta_info));
-
-        _save_extras(scan_grp_id, &(scan_info.extra_pvs));
+        if (!_save_scan_meta_data(scan_grp_id, &(scan_info.meta_info)) ||
+            !_save_extras(scan_grp_id, &(scan_info.extra_pvs)))
+        {
+            return false;
+        }
 
         if (params_override != nullptr)
         {
@@ -8005,13 +8905,12 @@ public:
                 }
             }
 
-            _save_scalers(maps_grp_id, scan_info.scaler_maps, params_override->us_amp_sens_num, params_override->us_amp_sens_unit, params_override->ds_amp_sens_num, params_override->ds_amp_sens_unit);
+            if (!_save_scalers(maps_grp_id, scan_info.scaler_maps, params_override->us_amp_sens_num, params_override->us_amp_sens_unit, params_override->ds_amp_sens_num, params_override->ds_amp_sens_unit)) return false;
         }
         else
         {
-            _save_scalers(maps_grp_id, scan_info.scaler_maps, (T_real)0.0, "0.0", (T_real)0.0, "0.0");
+            if (!_save_scalers(maps_grp_id, scan_info.scaler_maps, (T_real)0.0, "0.0", (T_real)0.0, "0.0")) return false;
         }
-        _close_h5_objects(_global_close_map);
 
         end = std::chrono::system_clock::now();
         std::chrono::duration<double> elapsed_seconds = end - start;
@@ -8036,6 +8935,10 @@ public:
         {
             return false;
         }
+        if (_cur_file_id < 0 || interf_arr->rows() == 0 || interf_arr->cols() == 0)
+        {
+            return false;
+        }
         count[0] = interf_arr->rows();
         count[1] = interf_arr->cols();
         if (false == _open_or_create_group(STR_MAPS, _cur_file_id, maps_grp_id))
@@ -8054,7 +8957,7 @@ public:
         {
             return false;
         }
-        return _write_h5d<T_real>(dset_values_id, dataspace_values_id, dataspace_values_id, H5P_DEFAULT, interf_arr->data());
+        return _write_h5d<T_real>(dset_values_id, dataspace_values_id, dataspace_values_id, H5P_DEFAULT, interf_arr->data()) >= 0;
     }
 
     //-----------------------------------------------------------------------------
@@ -8068,6 +8971,7 @@ public:
     {
 
         std::lock_guard<std::mutex> lock(_mutex);
+        Global_Close_Scope close_scope(_global_close_map);
         std::chrono::time_point<std::chrono::system_clock> start, end;
         start = std::chrono::system_clock::now();
 
@@ -8091,7 +8995,6 @@ public:
         hsize_t x_count[3] = { 1,1,1 };
         hsize_t y_offset[2] = { 0,0 };
         hsize_t y_count[2] = { 1,1 };
-        void* f_data;
         bool confocal_ver_2020 = false;
 
         if (_cur_file_id < 0)
@@ -8145,50 +9048,37 @@ public:
         if (xpos_dataspace_id < 0 || ypos_dataspace_id < 0 || xy_type < 0 || det_rank != 2)
         {
             logE << "X/Y position datasets must be valid rank-2 arrays in " << path << "\n";
-            _close_h5_objects(_global_close_map);
             return false;
         }
         det_dims_in.resize(det_rank);
         if (H5Sget_simple_extent_dims(xpos_dataspace_id, det_dims_in.data(), nullptr) < 0 ||
             det_dims_in[0] == 0 || det_dims_in[1] == 0)
         {
-            _close_h5_objects(_global_close_map);
             return false;
         }
 
-        if (false == _open_h5_dataset(STR_X_AXIS, xy_type, scan_grp_id, 1, &det_dims_in[1], &det_dims_in[1], dataset_id, dataspace_id))
+        if (false == _open_h5_dataset<T_real>(STR_X_AXIS, scan_grp_id, 1, &det_dims_in[1], &det_dims_in[1], dataset_id, dataspace_id))
         {
             logE << "Error creating " << STR_X_AXIS << "\n";
             return false;
         }
         x_count[1] = det_dims_in[1];
-        f_data = malloc(sizeof(float) * det_dims_in[1]);
-        if (f_data == nullptr)
-        {
-            _close_h5_objects(_global_close_map);
-            return false;
-        }
+        std::vector<T_real> x_data(static_cast<size_t>(det_dims_in[1]));
         H5Sselect_hyperslab(xpos_dataspace_id, H5S_SELECT_SET, x_offset, NULL, x_count, NULL);
-        status = H5Dread(xpos_id, xy_type, dataspace_id, xpos_dataspace_id, H5P_DEFAULT, f_data);
-        status = H5Dwrite(dataset_id, xy_type, H5S_ALL, dataspace_id, H5P_DEFAULT, f_data);
-        free(f_data);
+        status = _read_h5d<T_real>(xpos_id, dataspace_id, xpos_dataspace_id, H5P_DEFAULT, x_data.data());
+        if (status < 0 || _write_h5d<T_real>(dataset_id, H5S_ALL, dataspace_id, H5P_DEFAULT, x_data.data()) < 0) return false;
 
-        if (false == _open_h5_dataset(STR_Y_AXIS, xy_type, scan_grp_id, 1, &det_dims_in[0], &det_dims_in[0], dataset_id, dataspace_id))
+        if (false == _open_h5_dataset<T_real>(STR_Y_AXIS, scan_grp_id, 1, &det_dims_in[0], &det_dims_in[0], dataset_id, dataspace_id))
         {
             logE << "Error creating " << STR_Y_AXIS << "\n";
             return false;
         }
-        y_count[1] = det_dims_in[0];
-        f_data = malloc(sizeof(float) * det_dims_in[0]);
-        if (f_data == nullptr)
-        {
-            _close_h5_objects(_global_close_map);
-            return false;
-        }
+        y_count[0] = det_dims_in[0];
+        y_count[1] = 1;
+        std::vector<T_real> y_data(static_cast<size_t>(det_dims_in[0]));
         H5Sselect_hyperslab(ypos_dataspace_id, H5S_SELECT_SET, y_offset, NULL, y_count, NULL);
-        status = H5Dread(ypos_id, xy_type, dataspace_id, ypos_dataspace_id, H5P_DEFAULT, f_data);
-        status = H5Dwrite(dataset_id, xy_type, H5S_ALL, dataspace_id, H5P_DEFAULT, f_data);
-        free(f_data);
+        status = _read_h5d<T_real>(ypos_id, dataspace_id, ypos_dataspace_id, H5P_DEFAULT, y_data.data());
+        if (status < 0 || _write_h5d<T_real>(dataset_id, H5S_ALL, dataspace_id, H5P_DEFAULT, y_data.data()) < 0) return false;
 
         //Save scalers
         if (false == _open_h5_object(dset_detectors_id, H5O_DATASET, _global_close_map, "Detectors", src_maps_grp_id, false, false))
@@ -8225,22 +9115,26 @@ public:
             {
                 char str_dset_name[2048] = { 0 };
                 hid_t dsid;
-                hsize_t len = H5Gget_objname_by_idx(dset_detectors_id, i, str_dset_name, 2048);
+                const ssize_t len = H5Gget_objname_by_idx(dset_detectors_id, i, str_dset_name, sizeof(str_dset_name));
+                if (len < 0 || static_cast<size_t>(len) >= sizeof(str_dset_name)) return false;
                 if (_open_h5_object(dsid, H5O_DATASET, _global_close_map, str_dset_name, dset_detectors_id))
                 {
                     hid_t scaler_space = H5Dget_space(dsid);
                     _global_close_map.push({ scaler_space, H5O_DATASPACE });
                     hid_t scalers_type = H5Dget_type(dsid);
                     _global_close_map.push({ scalers_type, H5O_DATATYPE });
+                    if (H5Sget_simple_extent_ndims(scaler_space) != 2) return false;
                     names_off[0] = i;
                     if (first_save)
                     {
-                        H5Sget_simple_extent_dims(scaler_space, &scalers_count[0], NULL);
+                        if (H5Sget_simple_extent_dims(scaler_space, &scalers_count[0], NULL) < 0 ||
+                            scalers_count[0] == 0 || scalers_count[1] == 0 ||
+                            scalers_count[0] > std::numeric_limits<size_t>::max() / scalers_count[1]) return false;
                         value_count[0] = nobj;
                         value_count[1] = scalers_count[0];
                         value_count[2] = scalers_count[1];
                         // create values
-                        if (false == _open_h5_dataset(STR_VALUES, scalers_type, scalers_grp_id, 3, &value_count[0], &value_count[0], values_id, value_space))
+                        if (false == _open_h5_dataset<T_real>(STR_VALUES, scalers_grp_id, 3, &value_count[0], &value_count[0], values_id, value_space))
                         {
                             logE << "Error creating " << STR_VALUES << "\n";
                             return false;
@@ -8268,13 +9162,19 @@ public:
                         _create_memory_space(2, mem_count, mem_space);
                         first_save = false;
                     }
+                    else
+                    {
+                        hsize_t current_dims[2] = {0, 0};
+                        if (H5Sget_simple_extent_dims(scaler_space, current_dims, nullptr) < 0 ||
+                            current_dims[0] != scalers_count[0] || current_dims[1] != scalers_count[1]) return false;
+                    }
                     value_offset[0] = i;
                     H5Sselect_hyperslab(scaler_space, H5S_SELECT_SET, scalers_offset, nullptr, scalers_count, nullptr);
                     H5Sselect_hyperslab(value_space, H5S_SELECT_SET, value_offset, nullptr, value_count, nullptr);
                     H5Sselect_hyperslab(name_space, H5S_SELECT_SET, names_off, nullptr, names_cnt, nullptr);
                     H5Sselect_hyperslab(unit_space, H5S_SELECT_SET, names_off, nullptr, names_cnt, nullptr);
-                    status = H5Dread(dsid, scalers_type, mem_space, scaler_space, H5P_DEFAULT, &buffer[0]);
-                    status = H5Dwrite(values_id, scalers_type, mem_space, value_space, H5P_DEFAULT, &buffer[0]);
+                    status = _read_h5d<T_real>(dsid, mem_space, scaler_space, H5P_DEFAULT, buffer.data());
+                    if (status < 0 || _write_h5d<T_real>(values_id, mem_space, value_space, H5P_DEFAULT, buffer.data()) < 0) return false;
                     // Replace I0 with US_IC
                     if (strncmp("I0", str_dset_name, 2047) == 0)
                     {
@@ -8295,13 +9195,16 @@ public:
             hid_t values_id, value_space, dset_unit_id, dataspace_unit_id;
             hid_t scaler_space = H5Dget_space(dset_detectors_id);
             _global_close_map.push({ scaler_space, H5O_DATASPACE });
-            H5Sget_simple_extent_dims(scaler_space, &scalers_count[0], NULL);
+            if (H5Sget_simple_extent_ndims(scaler_space) != 3 ||
+                H5Sget_simple_extent_dims(scaler_space, &scalers_count[0], NULL) < 0 ||
+                scalers_count[0] == 0 || scalers_count[1] == 0 || scalers_count[2] == 0 ||
+                scalers_count[0] > std::numeric_limits<size_t>::max() / scalers_count[1]) return false;
             value_count[0] = scalers_count[2];
             value_count[1] = scalers_count[0];
             value_count[2] = scalers_count[1];
             hid_t scalers_type = H5Dget_type(dset_detectors_id);
             _global_close_map.push({ scalers_type, H5O_DATATYPE });
-            if (false == _open_h5_dataset(STR_VALUES, scalers_type, scalers_grp_id, 3, &value_count[0], &value_count[0], values_id, value_space))
+            if (false == _open_h5_dataset<T_real>(STR_VALUES, scalers_grp_id, 3, &value_count[0], &value_count[0], values_id, value_space))
             {
                 logE << "Error creating " << STR_NAMES << "\n";
                 return false;
@@ -8321,8 +9224,8 @@ public:
                 scalers_offset[2] = s;
                 H5Sselect_hyperslab(scaler_space, H5S_SELECT_SET, scalers_offset, nullptr, scalers_count, nullptr);
                 H5Sselect_hyperslab(value_space, H5S_SELECT_SET, value_offset, nullptr, value_count, nullptr);
-                status = H5Dread(dset_detectors_id, scalers_type, mem_space, scaler_space, H5P_DEFAULT, &buffer[0]);
-                status = H5Dwrite(values_id, scalers_type, mem_space, value_space, H5P_DEFAULT, &buffer[0]);
+                status = _read_h5d<T_real>(dset_detectors_id, mem_space, scaler_space, H5P_DEFAULT, buffer.data());
+                if (status < 0 || _write_h5d<T_real>(values_id, mem_space, value_space, H5P_DEFAULT, buffer.data()) < 0) return false;
             }
 
             //save the scalers names
@@ -8334,21 +9237,26 @@ public:
             auto attr_detector_names_id = h5_open_attr(dset_detectors_id, "Detector Names");
 
             det_rank = H5Sget_simple_extent_ndims(dataspace_detectors_id);
+            if (det_rank != 3) return false;
             det_dims_in.resize(det_rank);
-            H5Sget_simple_extent_dims(dataspace_detectors_id, &det_dims_in[0], NULL);
+            if (H5Sget_simple_extent_dims(dataspace_detectors_id, &det_dims_in[0], NULL) < 0) return false;
 
             auto ftype = h5_get_attr_type(attr_detector_names_id);
             auto type = h5_native_type(ftype);
+            auto detector_names_space = h5_get_attr_space(attr_detector_names_id);
+            if (!ftype.valid() || !type.valid() || !detector_names_space.valid() ||
+                H5Sget_simple_extent_npoints(detector_names_space) != static_cast<hssize_t>(det_dims_in[2]) ||
+                det_dims_in[2] > 256) return false;
             error = H5Aread(attr_detector_names_id, type, detector_names);
 
             if (error == 0)
             {
-                if (false == _open_h5_dataset(STR_VALUES, type, scalers_grp_id, 1, &det_dims_in[2], &det_dims_in[2], dataset_id, dataspace_id))
+                if (false == _open_h5_dataset(STR_NAMES, type, scalers_grp_id, 1, &det_dims_in[2], &det_dims_in[2], dataset_id, dataspace_id))
                 {
                     logE << "Error creating " << STR_NAMES << "\n";
                     return false;
                 }
-                if (false == _open_h5_dataset(STR_VALUES, type, scalers_grp_id, 1, &det_dims_in[2], &det_dims_in[2], dset_unit_id, dataspace_unit_id))
+                if (false == _open_h5_dataset(STR_UNITS, type, scalers_grp_id, 1, &det_dims_in[2], &det_dims_in[2], dset_unit_id, dataspace_unit_id))
                 {
                     logE << "Error creating " << STR_NAMES << "\n";
                     return false;
@@ -8363,8 +9271,6 @@ public:
                 //free(detector_names);
             }
         }
-
-        _close_h5_objects(_global_close_map);
 
         end = std::chrono::system_clock::now();
         std::chrono::duration<double> elapsed_seconds = end - start;
@@ -8384,6 +9290,7 @@ public:
     {
 
         std::lock_guard<std::mutex> lock(_mutex);
+        Global_Close_Scope close_scope(_global_close_map);
         std::chrono::time_point<std::chrono::system_clock> start, end;
         start = std::chrono::system_clock::now();
 
@@ -8406,8 +9313,8 @@ public:
         hsize_t xy_offset[3] = { 0,0,0 };
         hsize_t xy_count[3] = { 1,1,1 };
         GSE_CARS_SAVE_VER version = GSE_CARS_SAVE_VER::UNKNOWN;
-        std::vector<float> x_data;
-        std::vector<float> y_data;
+        std::vector<T_real> x_data;
+        std::vector<T_real> y_data;
 
         if (_cur_file_id < 0)
         {
@@ -8459,23 +9366,21 @@ public:
         if (xypos_dataspace_id < 0 || xy_type < 0 || det_rank != 3)
         {
             logE << "positions/pos must be a valid rank-3 array in " << path << "\n";
-            _close_h5_objects(_global_close_map);
             return false;
         }
         det_dims_in.resize(det_rank);
         if (H5Sget_simple_extent_dims(xypos_dataspace_id, det_dims_in.data(), nullptr) < 0 ||
             det_dims_in[0] == 0 || det_dims_in[1] == 0 || det_dims_in[2] < 2)
         {
-            _close_h5_objects(_global_close_map);
             return false;
         }
 
-        if (false == _open_h5_dataset(STR_X_AXIS, xy_type, scan_grp_id, 1, &det_dims_in[1], &det_dims_in[1], x_dataset_id, x_dataspace_id))
+        if (false == _open_h5_dataset<T_real>(STR_X_AXIS, scan_grp_id, 1, &det_dims_in[1], &det_dims_in[1], x_dataset_id, x_dataspace_id))
         {
             logE << "Error creating " << STR_X_AXIS << "\n";
             return false;
         }
-        if (false == _open_h5_dataset(STR_Y_AXIS, xy_type, scan_grp_id, 1, &det_dims_in[0], &det_dims_in[0], y_dataset_id, y_dataspace_id))
+        if (false == _open_h5_dataset<T_real>(STR_Y_AXIS, scan_grp_id, 1, &det_dims_in[0], &det_dims_in[0], y_dataset_id, y_dataspace_id))
         {
             logE << "Error creating " << STR_Y_AXIS << "\n";
             return false;
@@ -8490,38 +9395,40 @@ public:
         mem_count[1] = det_dims_in[1];
 
         status = H5Sselect_hyperslab(xypos_dataspace_id, H5S_SELECT_SET, xy_offset, NULL, xy_count, NULL);
-        status = H5Dread(xypos_id, xy_type, x_dataspace_id, xypos_dataspace_id, H5P_DEFAULT, &x_data[0]);
+        status = _read_h5d<T_real>(xypos_id, x_dataspace_id, xypos_dataspace_id, H5P_DEFAULT, x_data.data());
         if (status > -1)
         {
-            status = H5Dwrite(x_dataset_id, xy_type, H5S_ALL, x_dataspace_id, H5P_DEFAULT, &x_data[0]);
+            status = _write_h5d<T_real>(x_dataset_id, H5S_ALL, x_dataspace_id, H5P_DEFAULT, x_data.data());
         }
+        if (status < 0) return false;
 
         xy_offset[2] = 1;
         xy_count[1] = 1;
         xy_count[0] = det_dims_in[0];
 
         status = H5Sselect_hyperslab(xypos_dataspace_id, H5S_SELECT_SET, xy_offset, NULL, xy_count, NULL);
-        status = H5Dread(xypos_id, xy_type, y_dataspace_id, xypos_dataspace_id, H5P_DEFAULT, &y_data[0]);
+        status = _read_h5d<T_real>(xypos_id, y_dataspace_id, xypos_dataspace_id, H5P_DEFAULT, y_data.data());
         if (status > -1)
         {
-            status = H5Dwrite(y_dataset_id, xy_type, H5S_ALL, y_dataspace_id, H5P_DEFAULT, &y_data[0]);
+            status = _write_h5d<T_real>(y_dataset_id, H5S_ALL, y_dataspace_id, H5P_DEFAULT, y_data.data());
         }
+        if (status < 0) return false;
 
         //Save scalers
         //names
         std::vector<std::string> names_array = { STR_US_IC, STR_DS_IC, "I2", "TSCALER" };
         std::vector<std::string> units_array = { "cts/us", "cts/us", "cts/us", "us" };
-        _create_memory_space(1, &single_count[0], mem_single_space);
-        single_count[0] = 4;
-        single_count[0] = 1;
+        if (!_create_memory_space(1, &single_count[0], mem_single_space)) return false;
+        hsize_t names_dims[1] = {4};
         hid_t dtype = H5Tcopy(H5T_C_S1);
-        H5Tset_size(dtype, 255);
-        if (false == _open_h5_dataset(STR_NAMES, dtype, scan_grp_id, 1, &single_count[0], &single_count[0], names_id, name_space))
+        if (dtype < 0 || H5Tset_size(dtype, 255) < 0) return false;
+        _global_close_map.push({dtype, H5O_DATATYPE});
+        if (false == _open_h5_dataset(STR_NAMES, dtype, scalers_grp_id, 1, names_dims, names_dims, names_id, name_space))
         {
             logE << "Error creating " << STR_NAMES << "\n";
             return false;
         }
-        if (false == _open_h5_dataset(STR_UNITS, dtype, scan_grp_id, 1, &single_count[0], &single_count[0], units_id, unit_space))
+        if (false == _open_h5_dataset(STR_UNITS, dtype, scalers_grp_id, 1, names_dims, names_dims, units_id, unit_space))
         {
             logE << "Error creating " << STR_UNITS << "\n";
             return false;
@@ -8535,8 +9442,8 @@ public:
             names_array[i].copy(tmp_char, 254);
             units_array[i].copy(unit_char, 254);
             H5Sselect_hyperslab(name_space, H5S_SELECT_SET, single_offset, nullptr, single_count, nullptr);
-            H5Dwrite(names_id, dtype, mem_single_space, name_space, H5P_DEFAULT, (void*)tmp_char);
-            H5Dwrite(units_id, dtype, mem_single_space, name_space, H5P_DEFAULT, (void*)unit_char);
+            if (H5Dwrite(names_id, dtype, mem_single_space, name_space, H5P_DEFAULT, (void*)tmp_char) < 0 ||
+                H5Dwrite(units_id, dtype, mem_single_space, unit_space, H5P_DEFAULT, (void*)unit_char) < 0) return false;
         }
         //values
 
@@ -8544,13 +9451,15 @@ public:
         value_count[1] = det_dims_in[0];
         value_count[2] = det_dims_in[1];
 
-        if (false == _open_h5_dataset(STR_VALUES, dtype, scalers_grp_id, 3, &value_count[0], &value_count[0], values_id, value_space))
+        if (false == _open_h5_dataset<T_real>(STR_VALUES, scalers_grp_id, 3, &value_count[0], &value_count[0], values_id, value_space))
         {
             logE << "Error creating " << STR_VALUES << "\n";
             return false;
         }
-        std::vector<T_real> buffer(det_dims_in[0] * det_dims_in[1]);
+        if (det_dims_in[0] > std::numeric_limits<size_t>::max() / det_dims_in[1]) return false;
+        std::vector<T_real> buffer(static_cast<size_t>(det_dims_in[0] * det_dims_in[1]));
         value_count[0] = 1;
+        if (!_create_memory_space(2, &mem_count[0], buffer_space)) return false;
 
 
         if (version == GSE_CARS_SAVE_VER::XRMMAP)
@@ -8565,38 +9474,36 @@ public:
                 return false;
 
 
-            hid_t scaler_space = H5Dget_space(upstream_ic_id);
-
-            status = _read_h5d<T_real>(upstream_ic_id, scaler_space, scaler_space, H5P_DEFAULT, &buffer[0]);
+            status = _read_h5d<T_real>(upstream_ic_id, buffer_space, H5S_ALL, H5P_DEFAULT, buffer.data());
             if (status > -1)
             {
                 value_offset[0] = 0;
                 H5Sselect_hyperslab(value_space, H5S_SELECT_SET, value_offset, nullptr, value_count, nullptr);
-                status = _write_h5d<T_real>(values_id, scaler_space, value_space, H5P_DEFAULT, &buffer[0]);
+                status = _write_h5d<T_real>(values_id, buffer_space, value_space, H5P_DEFAULT, buffer.data());
             }
 
-            status = _read_h5d<T_real>(downstream_ic_id, scaler_space, scaler_space, H5P_DEFAULT, &buffer[0]);
+            status = _read_h5d<T_real>(downstream_ic_id, buffer_space, H5S_ALL, H5P_DEFAULT, buffer.data());
             if (status > -1)
             {
                 value_offset[0] = 1;
                 H5Sselect_hyperslab(value_space, H5S_SELECT_SET, value_offset, nullptr, value_count, nullptr);
-                status = _write_h5d<T_real>(values_id, scaler_space, value_space, H5P_DEFAULT, &buffer[0]);
+                status = _write_h5d<T_real>(values_id, buffer_space, value_space, H5P_DEFAULT, buffer.data());
             }
 
-            status = _read_h5d<T_real>(i2_id, scaler_space, scaler_space, H5P_DEFAULT, &buffer[0]);
+            status = _read_h5d<T_real>(i2_id, buffer_space, H5S_ALL, H5P_DEFAULT, buffer.data());
             if (status > -1)
             {
                 value_offset[0] = 2;
                 H5Sselect_hyperslab(value_space, H5S_SELECT_SET, value_offset, nullptr, value_count, nullptr);
-                status = _write_h5d<T_real>(values_id, scaler_space, value_space, H5P_DEFAULT, &buffer[0]);
+                status = _write_h5d<T_real>(values_id, buffer_space, value_space, H5P_DEFAULT, buffer.data());
             }
 
-            status = _read_h5d<T_real>(tscaler_id, scaler_space, scaler_space, H5P_DEFAULT, &buffer[0]);
+            status = _read_h5d<T_real>(tscaler_id, buffer_space, H5S_ALL, H5P_DEFAULT, buffer.data());
             if (status > -1)
             {
                 value_offset[0] = 3;
                 H5Sselect_hyperslab(value_space, H5S_SELECT_SET, value_offset, nullptr, value_count, nullptr);
-                status = _write_h5d<T_real>(values_id, scaler_space, value_space, H5P_DEFAULT, &buffer[0]);
+                status = _write_h5d<T_real>(values_id, buffer_space, value_space, H5P_DEFAULT, buffer.data());
             }
 
         }
@@ -8609,11 +9516,11 @@ public:
                 return false;
 
             hid_t scaler_name_space = H5Dget_space(scalers_names_id);
-            _global_close_map.push({ buffer_space, H5O_DATASPACE });
+            if (scaler_name_space < 0 || H5Sget_simple_extent_ndims(scaler_name_space) != 1) return false;
+            _global_close_map.push({ scaler_name_space, H5O_DATASPACE });
             hid_t scaler_space = H5Dget_space(scalers_ds_id);
-            _global_close_map.push({ buffer_space, H5O_DATASPACE });
-
-            _create_memory_space(2, &mem_count[0], buffer_space);
+            if (scaler_space < 0 || H5Sget_simple_extent_ndims(scaler_space) != 3) return false;
+            _global_close_map.push({ scaler_space, H5O_DATASPACE });
 
 
             H5Sget_simple_extent_dims(scaler_name_space, &single_count[0], NULL);
@@ -8639,12 +9546,12 @@ public:
                         xy_count[2] = 1;
 
                         H5Sselect_hyperslab(scaler_space, H5S_SELECT_SET, xy_offset, nullptr, xy_count, nullptr);
-                        status = _read_h5d<T_real>(scalers_ds_id, buffer_space, scaler_space, H5P_DEFAULT, &buffer[0]);
+                        status = _read_h5d<T_real>(scalers_ds_id, buffer_space, scaler_space, H5P_DEFAULT, buffer.data());
                         if (status > -1)
                         {
                             value_offset[0] = save_name_idx[sname];
                             H5Sselect_hyperslab(value_space, H5S_SELECT_SET, value_offset, nullptr, value_count, nullptr);
-                            status = _write_h5d<T_real>(values_id, buffer_space, value_space, H5P_DEFAULT, &buffer[0]);
+                            status = _write_h5d<T_real>(values_id, buffer_space, value_space, H5P_DEFAULT, buffer.data());
                         }
                     }
                 }
@@ -8652,10 +9559,10 @@ public:
         }
 
         hid_t ocpypl_id = H5Pcreate(H5P_OBJECT_COPY);
+        if (ocpypl_id < 0) return false;
         _global_close_map.push({ ocpypl_id, H5O_PROPERTY });
         status = H5Ocopy(src_maps_grp_id, "config", scan_grp_id, "config", ocpypl_id, H5P_DEFAULT);
-
-        _close_h5_objects(_global_close_map);
+        if (status < 0) return false;
 
 
         end = std::chrono::system_clock::now();
@@ -8677,6 +9584,7 @@ public:
     {
 
         ////std::lock_guard<std::mutex> lock(_mutex);
+        Global_Close_Scope close_scope(_global_close_map);
         std::chrono::time_point<std::chrono::system_clock> start, end;
         start = std::chrono::system_clock::now();
 
@@ -8702,7 +9610,7 @@ public:
         scan_info.meta_info.scan_type = STR_SCAN_TYPE_2D_MAP;
         scan_info.meta_info.name = path;
         scan_info.meta_info.theta = 0;
-        std::vector<double> buffer;
+        std::vector<T_real> buffer;
 
         if (_cur_file_id < 0)
         {
@@ -8715,17 +9623,14 @@ public:
 
         if (false == _open_or_create_group(STR_MAPS, _cur_file_id, maps_grp_id))
         {
-            _close_h5_objects(_global_close_map);
             return false;
         }
         if (false == _open_or_create_group(STR_SCAN, maps_grp_id, scan_grp_id))
         {
-            _close_h5_objects(_global_close_map);
             return false;
         }
         if (false == _open_or_create_group(STR_SCALERS, maps_grp_id, scalers_grp_id))
         {
-            _close_h5_objects(_global_close_map);
             return false;
         }
 
@@ -8736,13 +9641,11 @@ public:
 
         if (false == _open_h5_object(src_maps_grp_id, H5O_GROUP, _global_close_map, "xrfmap", file_id))
         {
-            _close_h5_objects(_global_close_map);
             return false;
         }
 
         if (false == _open_h5_object(xypos_id, H5O_DATASET, _global_close_map, "positions/pos", src_maps_grp_id))
         {
-            _close_h5_objects(_global_close_map);
             return false;
         }
         xypos_dataspace_id = H5Dget_space(xypos_id);
@@ -8754,26 +9657,23 @@ public:
         if (xypos_dataspace_id < 0 || xy_type < 0 || det_rank != 3)
         {
             logE << "positions/pos must be a valid rank-3 array in " << path << "\n";
-            _close_h5_objects(_global_close_map);
             return false;
         }
         det_dims_in.resize(det_rank);
         if (H5Sget_simple_extent_dims(xypos_dataspace_id, det_dims_in.data(), nullptr) < 0 ||
             det_dims_in[0] < 2 || det_dims_in[1] == 0 || det_dims_in[2] == 0)
         {
-            _close_h5_objects(_global_close_map);
             return false;
         }
 
-        if (false == _open_h5_dataset(STR_X_AXIS, xy_type, scan_grp_id, 1, &det_dims_in[2], &det_dims_in[2], x_dataset_id, x_dataspace_id))
+        hsize_t axis_dims[2] = {det_dims_in[1], det_dims_in[2]};
+        if (false == _open_h5_dataset<T_real>(STR_X_AXIS, scan_grp_id, 2, axis_dims, axis_dims, x_dataset_id, x_dataspace_id))
         {
-            _close_h5_objects(_global_close_map);
             logE << "Error creating " << STR_X_AXIS << "\n";
             return false;
         }
-        if (false == _open_h5_dataset(STR_Y_AXIS, xy_type, scan_grp_id, 1, &det_dims_in[1], &det_dims_in[1], y_dataset_id, y_dataspace_id))
+        if (false == _open_h5_dataset<T_real>(STR_Y_AXIS, scan_grp_id, 2, axis_dims, axis_dims, y_dataset_id, y_dataspace_id))
         {
-            _close_h5_objects(_global_close_map);
             logE << "Error creating " << STR_Y_AXIS << "\n";
             return false;
         }
@@ -8798,17 +9698,14 @@ public:
         hid_t scaler_name_id, scaler_val_id, scaler_grp_id;
         if (false == _open_h5_object(scaler_grp_id, H5O_GROUP, _global_close_map, "scalers", src_maps_grp_id))
         {
-            _close_h5_objects(_global_close_map);   
             return false;
         }
         if (false == _open_h5_object(scaler_name_id, H5O_DATASET, _global_close_map, "name", scaler_grp_id))
         {
-            _close_h5_objects(_global_close_map);
             return false;
         }
         if (false == _open_h5_object(scaler_val_id, H5O_DATASET, _global_close_map, "val", scaler_grp_id))
         {
-            _close_h5_objects(_global_close_map);
             return false;
         }
 
@@ -8818,8 +9715,11 @@ public:
         auto scaler_type = h5_get_type(scaler_val_id);
         auto scaler_val_space = h5_get_space(scaler_val_id);
         hid_t val_rank = H5Sget_simple_extent_ndims(scaler_val_space);
+        if (!scaler_name_space.valid() || !scaler_type.valid() || !scaler_val_space.valid() || val_rank != 3) return false;
         val_dims_in.resize(val_rank);
-        H5Sget_simple_extent_dims(scaler_val_space, &val_dims_in[0], NULL);
+        if (H5Sget_simple_extent_dims(scaler_val_space, &val_dims_in[0], NULL) < 0 ||
+            val_dims_in[0] == 0 || val_dims_in[1] == 0 || val_dims_in[2] == 0 ||
+            val_dims_in[0] > std::numeric_limits<size_t>::max() / val_dims_in[1] || val_dims_in[2] > 1000000) return false;
 
         value_count[0] = val_dims_in[2];
         value_count[1] = val_dims_in[0];
@@ -8830,7 +9730,7 @@ public:
         hid_t mem_single_space;
         // _create_memory_space already records the handle; pushing it again
         // here meant H5Sclose ran against the same id twice.
-        _create_memory_space(1, &single_count[0], mem_single_space);
+        if (!_create_memory_space(1, &single_count[0], mem_single_space)) return false;
         hid_t names_id, name_space, units_id, units_space, values_id, value_space;
         single_count[0] = val_dims_in[2];
 
@@ -8841,28 +9741,32 @@ public:
         if (false == _open_h5_dataset(STR_NAMES, dtype, scalers_grp_id, 1, &single_count[0], &single_count[0], names_id, name_space))
         {
             logW << "Error creating " << STR_NAMES << "\n";
+            return false;
         }
         if (false == _open_h5_dataset(STR_UNITS, dtype, scalers_grp_id, 1, &single_count[0], &single_count[0], units_id, units_space))
         {
             logW << "Error creating " << STR_UNITS << "\n";
+            return false;
         }
-        if (false == _open_h5_dataset(STR_VALUES, scaler_type, scalers_grp_id, 3, &value_count[0], &value_count[0], values_id, value_space))
+        if (false == _open_h5_dataset<T_real>(STR_VALUES, scalers_grp_id, 3, &value_count[0], &value_count[0], values_id, value_space))
         {
             logW << "Error creating " << STR_VALUES << "\n";
+            return false;
         }
 
         char tmp_char[255] = { 0 };
-        char *tmp_char_arr[255] = { nullptr };
+        std::vector<char*> tmp_char_arr(static_cast<size_t>(val_dims_in[2]), nullptr);
         char unit_char[255] = "cts";
         buffer.resize(val_dims_in[0] * val_dims_in[1]);
         hid_t mem_space;
-        _create_memory_space(2, mem_count, mem_space);
+        if (!_create_memory_space(2, mem_count, mem_space)) return false;
         size_t scaler_cnt = val_dims_in[2];
         val_dims_in[2] = 1;
         value_count[0] = 1;
         single_count[0] = 1;
 
-        hid_t rstatus = H5Dread(scaler_name_id, dtype2, H5S_ALL, H5S_ALL, H5P_DEFAULT, (void*)tmp_char_arr);
+        if (H5Sget_simple_extent_npoints(scaler_name_space) != static_cast<hssize_t>(scaler_cnt)) return false;
+        hid_t rstatus = H5Dread(scaler_name_id, dtype2, H5S_ALL, H5S_ALL, H5P_DEFAULT, tmp_char_arr.data());
 
         for (hsize_t i = 0; i < scaler_cnt; i++)
         {
@@ -8876,8 +9780,9 @@ public:
 
             if (rstatus > -1)
             {
+                if (tmp_char_arr[i] == nullptr) return false;
                 std::string read_name = std::string(tmp_char_arr[i]);
-                read_name.erase(std::remove_if(read_name.begin(), read_name.end(), ::isspace), read_name.end());
+                read_name.erase(std::remove_if(read_name.begin(), read_name.end(), [](unsigned char c) { return std::isspace(c); }), read_name.end());
                 read_name.erase(std::find(read_name.begin(), read_name.end(), '\0'), read_name.end());
                 std::string out_label = "";
                 std::string beamline = "";
@@ -8898,12 +9803,13 @@ public:
                 H5free_memory(tmp_char_arr[i]);
             }
 
-            H5Dwrite(units_id, dtype, mem_single_space, name_space, H5P_DEFAULT, (void*)unit_char);
-            status = H5Dread(scaler_val_id, scaler_type, mem_space, scaler_val_space, H5P_DEFAULT, (void*)buffer.data());
+            if (H5Dwrite(units_id, dtype, mem_single_space, units_space, H5P_DEFAULT, (void*)unit_char) < 0) return false;
+            status = _read_h5d<T_real>(scaler_val_id, mem_space, scaler_val_space, H5P_DEFAULT, buffer.data());
             if (status > -1)
             {
-                H5Dwrite(values_id, scaler_type, mem_space, value_space, H5P_DEFAULT, (void*)buffer.data());
+                if (_write_h5d<T_real>(values_id, mem_space, value_space, H5P_DEFAULT, buffer.data()) < 0) return false;
             }
+            else return false;
         }
 
         if (_open_or_create_group(STR_SCAN_METADATA, src_maps_grp_id, metadata_id))
@@ -8911,42 +9817,37 @@ public:
             // load attributes from this folder
             int na = H5Aget_num_attrs(metadata_id);
 
-            std::vector<double> ddata(10);
-            std::vector<long> ldata(10);
-
             for (int i = 0; i < na; i++)
             {
-                char* adata[25];
-                for (int a = 0; a < 25; a++)
-                {
-                    adata[a] = nullptr;
-                }
                 H5Attr aid(H5Aopen_idx(metadata_id, (unsigned int)i));
+                if (!aid.valid()) continue;
 
-                char buf[1000];
-                ssize_t len = H5Aget_name(aid, 1000, buf);
+                const ssize_t len = H5Aget_name(aid, 0, nullptr);
+                if (len < 0) continue;
+                std::vector<char> buf(static_cast<size_t>(len) + 1, '\0');
+                if (H5Aget_name(aid, buf.size(), buf.data()) < 0) continue;
                 data_struct::Extra_PV e_pv;
-                e_pv.name = std::string(buf, len);
+                e_pv.name = std::string(buf.data(), static_cast<size_t>(len));
 
                 // aid/atype/ntype release at the end of each iteration; ntype
                 // previously leaked one datatype handle per attribute.
                 auto atype = h5_get_attr_type(aid);
                 auto ntype = h5_native_type(atype);
+                auto attr_space = h5_get_attr_space(aid);
+                const hssize_t attr_count = attr_space.valid() ? H5Sget_simple_extent_npoints(attr_space) : -1;
+                if (!atype.valid() || !ntype.valid() || attr_count <= 0 || attr_count > 1000000) continue;
                 H5T_class_t type_class =  H5Tget_class(atype);
                 //if (type_class == H5T_STRING)
                 if (H5Tis_variable_str(atype) > 0)
                 {
-                    if (H5Aread(aid, ntype, &adata) > -1)
+                    std::vector<char*> adata(static_cast<size_t>(attr_count), nullptr);
+                    if (H5Aread(aid, ntype, adata.data()) > -1 && adata[0] != nullptr)
                     {
                         e_pv.value = std::string(adata[0]);
                     }
-                    for (int q = 0; q < 25; q++)
+                    for (char* value : adata)
                     {
-                        if (adata[q] != nullptr)
-                        {
-                            H5free_memory(adata[q]);
-                            adata[q] = nullptr;
-                        }
+                        if (value != nullptr) H5free_memory(value);
                     }
                 }
                 else if (type_class == H5T_ARRAY)
@@ -8955,14 +9856,16 @@ public:
                 }
                 else if(type_class == H5T_FLOAT)
                 {
-                    if (H5Aread(aid, H5T_NATIVE_DOUBLE, (void*)ddata.data()) > -1)
+                    std::vector<double> ddata(static_cast<size_t>(attr_count));
+                    if (H5Aread(aid, H5T_NATIVE_DOUBLE, ddata.data()) > -1)
                     {
                         e_pv.value = std::to_string(ddata[0]);
                     }
                 }
                 else if (type_class == H5T_INTEGER)
                 {
-                    if (H5Aread(aid, H5T_NATIVE_LONG, (void*)ldata.data()) > -1)
+                    std::vector<long> ldata(static_cast<size_t>(attr_count));
+                    if (H5Aread(aid, H5T_NATIVE_LONG, ldata.data()) > -1)
                     {
                         e_pv.value = std::to_string(ldata[0]);
                     }
@@ -8971,12 +9874,9 @@ public:
 
                 scan_info.extra_pvs.push_back(e_pv);
             }
-            save_scan_scalers<T_real>(scan_info, nullptr);
+            if (!save_scan_scalers<T_real>(scan_info, nullptr)) return false;
 
         }
-
-        _close_h5_objects(_global_close_map);
-
 
         end = std::chrono::system_clock::now();
         std::chrono::duration<double> elapsed_seconds = end - start;
@@ -9456,7 +10356,11 @@ public:
 
         // string type used to read fixed length string datasets (names and branching ratio lines)
         hid_t memtype = H5Tcopy(H5T_C_S1);
-        H5Tset_size(memtype, 256);
+        if (memtype < 0 || H5Tset_size(memtype, 256) < 0)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
         close_map.push({ memtype, H5O_DATATYPE });
 
         // ---- read fit parameters table ----
@@ -9479,7 +10383,7 @@ public:
         hid_t values_space = H5Dget_space(fitp_values_id);
         close_map.push({ values_space, H5O_DATASPACE });
 
-        if (H5Sget_simple_extent_ndims(values_space) != 2)
+        if (H5Sget_simple_extent_ndims(names_space) != 1 || H5Sget_simple_extent_ndims(values_space) != 2)
         {
             logE << str_values << " rank != 2. Can not load fit parameters.\n";
             _close_h5_objects(close_map);
@@ -9487,9 +10391,18 @@ public:
         }
 
         hsize_t names_dims[1] = { 0 };
-        H5Sget_simple_extent_dims(names_space, &names_dims[0], nullptr);
+        if (H5Sget_simple_extent_dims(names_space, &names_dims[0], nullptr) < 0)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
         hsize_t values_dims[2] = { 0, 0 };
-        H5Sget_simple_extent_dims(values_space, &values_dims[0], nullptr);
+        if (H5Sget_simple_extent_dims(values_space, &values_dims[0], nullptr) < 0 ||
+            names_dims[0] == 0 || values_dims[0] == 0 || values_dims[1] == 0 || values_dims[1] > 1024)
+        {
+            _close_h5_objects(close_map);
+            return false;
+        }
 
         // number of parameters is limited by both the names and values datasets
         hsize_t nparams = std::min(names_dims[0], values_dims[0]);
@@ -9555,9 +10468,10 @@ public:
             }
             hid_t br_space = H5Dget_space(br_dset_id);
             close_map.push({ br_space, H5O_DATASPACE });
+            if (br_space < 0 || H5Sget_simple_extent_ndims(br_space) != 1) return;
 
             hsize_t br_dims[1] = { 0 };
-            H5Sget_simple_extent_dims(br_space, &br_dims[0], nullptr);
+            if (H5Sget_simple_extent_dims(br_space, &br_dims[0], nullptr) < 0) return;
 
             hsize_t br_count[1] = { 1 };
             hid_t br_mem_space = H5Screate_simple(1, br_count, nullptr);
@@ -9772,6 +10686,12 @@ private:
     template<typename T_real>
     bool _save_scan_meta_data(hid_t scan_grp_id, data_struct::Scan_Meta_Info<T_real>* meta_info)
     {
+        Global_Close_Scope close_scope(_global_close_map);
+
+        if (scan_grp_id < 0 || meta_info == nullptr || meta_info->x_axis.size() == 0 || meta_info->y_axis.size() == 0)
+        {
+            return false;
+        }
 
         hid_t dataspace_id = -1, memoryspace_id = -1;
         herr_t status = -1;
@@ -9782,36 +10702,44 @@ private:
         try
         {
             filetype = H5Tcopy(H5T_FORTRAN_S1);
-            H5Tset_size(filetype, 256);
+            if (filetype < 0 || H5Tset_size(filetype, 256) < 0) return false;
+            _global_close_map.push({filetype, H5O_DATATYPE});
             memtype = H5Tcopy(H5T_C_S1);
-            status = H5Tset_size(memtype, 255);
+            if (memtype < 0 || H5Tset_size(memtype, 255) < 0) return false;
+            _global_close_map.push({memtype, H5O_DATATYPE});
 
             //save y axis
             count[0] = meta_info->y_axis.rows();
             count[1] = meta_info->y_axis.cols();
-            _create_memory_space(2, count, memoryspace_id);
+            if (!_create_memory_space(2, count, memoryspace_id)) return false;
             if (_open_h5_dataset<T_real>(STR_Y_AXIS, scan_grp_id, 2, count, count, dset_id, dataspace_id))
             {
                 status = _write_h5d<T_real>(dset_id, memoryspace_id, dataspace_id, H5P_DEFAULT, (void*)meta_info->y_axis.data());
                 if (status < 0)
                 {
                     logE << "failed to write " << STR_Y_AXIS << "\n";
+                    return false;
                 }
             }
+            else return false;
 
-            _create_memory_space(2, count, memoryspace_id);
+            count[0] = meta_info->x_axis.rows();
+            count[1] = meta_info->x_axis.cols();
+            if (!_create_memory_space(2, count, memoryspace_id)) return false;
             if (_open_h5_dataset<T_real>(STR_X_AXIS, scan_grp_id, 2, count, count, dset_id, dataspace_id))
             {
                 status = _write_h5d<T_real>(dset_id, memoryspace_id, dataspace_id, H5P_DEFAULT, (void*)meta_info->x_axis.data());
                 if (status < 0)
                 {
                     logE << "failed to write " << STR_X_AXIS << "\n";
+                    return false;
                 }
             }
+            else return false;
 
             //save requested rows
             count[0] = 1;
-            _create_memory_space(1, count, memoryspace_id);
+            if (!_create_memory_space(1, count, memoryspace_id)) return false;
             if (_open_h5_dataset(STR_REQUESTED_ROWS, H5T_INTEL_I32, scan_grp_id, 1, count, count, dset_id, dataspace_id))
             {       
                 status = H5Dwrite(dset_id, H5T_NATIVE_INT, memoryspace_id, dataspace_id, H5P_DEFAULT, (void*)&(meta_info->requested_rows));
@@ -9904,6 +10832,7 @@ private:
     template<typename T_real>
     bool _save_scalers(hid_t maps_grp_id, std::unordered_map<std::string, std::shared_ptr<Scaler_Map<T_real>>>& scaler_maps, T_real us_amps_val, std::string us_amps_unit, T_real ds_amps_val, std::string ds_amps_unit)
     {
+        Global_Close_Scope close_scope(_global_close_map);
 
         hid_t dataspace_values_id = -1, memoryspace_id = -1, dataspace_names_id = -1, memoryspace_str_id = -1;
         hid_t dataspace_units_id = -1;
@@ -9922,7 +10851,7 @@ private:
         hsize_t count_3d[3] = { 1, 1, 1 };
         hsize_t chunk_3d[3] = { 1, 1, 1 };
 
-        _create_memory_space(1, count, memoryspace_str_id);
+        if (!_create_memory_space(1, count, memoryspace_str_id)) return false;
 
         // Owned: released on every exit path, including the early returns below.
         auto filetype = h5_string_type(H5T_FORTRAN_S1, 256);
@@ -9936,11 +10865,21 @@ private:
             return false;
         }
 
-        _save_amps(scalers_grp_id, us_amps_val, us_amps_unit, ds_amps_val, ds_amps_unit);
+        if (!_save_amps(scalers_grp_id, us_amps_val, us_amps_unit, ds_amps_val, ds_amps_unit)) return false;
         if(scaler_maps.size() > 0)
         {
+            if (scaler_maps.begin()->second == nullptr) return false;
             int cols = scaler_maps.begin()->second->values.cols();
             int rows = scaler_maps.begin()->second->values.rows();
+            if (rows <= 0 || cols <= 0) return false;
+            for (const auto& entry : scaler_maps)
+            {
+                if (entry.second == nullptr || entry.second->values.rows() != rows || entry.second->values.cols() != cols)
+                {
+                    logE << "Scaler maps must be non-null and have identical dimensions\n";
+                    return false;
+                }
+            }
 
             if (rows > 0 && cols > 0)
             {
@@ -10103,7 +11042,8 @@ private:
                 count_3d[0] = 1;
                 count[0] = 1;
 
-                _create_memory_space(2, count_2d, memoryspace_id);
+                if (!_create_memory_space(2, count_2d, memoryspace_id)) return false;
+                bool write_ok = true;
                 int idx = 0;
                 for (const auto& itr : scaler_maps)
                 {
@@ -10128,11 +11068,13 @@ private:
                     if (status < 0)
                     {
                         logE << "failed to write " << STR_NAMES << "\n";
+                        write_ok = false;
                     }
                     status = H5Dwrite(dset_units_id, memtype, memoryspace_str_id, dataspace_units_id, H5P_DEFAULT, (void*)tmp_char_units);
                     if (status < 0)
                     {
                         logE << "failed to write " << STR_UNITS << "\n";
+                        write_ok = false;
                     }
                     H5Sselect_hyperslab(dataspace_values_id, H5S_SELECT_SET, offset_3d, NULL, count_3d, NULL);
                     itr.second->values = itr.second->values.unaryExpr([](T_real v) { return std::isfinite(v) ? v : (T_real)0.0; });
@@ -10140,8 +11082,10 @@ private:
                     if (status < 0)
                     {
                         logE << "failed to write " << STR_VALUES << "\n";
+                        write_ok = false;
                     }
                 }
+                if (!write_ok) return false;
             }
         }
 
@@ -10153,23 +11097,23 @@ private:
     //-----------------------------------------------------------------------------
 
     template<typename T_real>
-    void _save_amps(hid_t scalers_grp_id, T_real us_amp_sens_num_val, std::string us_amp_sens_unit_val, T_real ds_amp_sens_num_val, std::string ds_amp_sens_unit_val)
+    bool _save_amps(hid_t scalers_grp_id, T_real us_amp_sens_num_val, std::string us_amp_sens_unit_val, T_real ds_amp_sens_num_val, std::string ds_amp_sens_unit_val)
     {
+        Global_Close_Scope close_scope(_global_close_map);
 
         hid_t dataspace_us_id, dataspace_ds_id, memoryspace_id;
         hid_t dset_us_id, dset_ds_id;
         herr_t status;
         hid_t dset_id, dataspace_id;
-        hid_t filetype, memtype;
+        H5Type filetype(H5Tcopy(H5T_FORTRAN_S1));
+        H5Type memtype(H5Tcopy(H5T_C_S1));
 
         char tmp_char[255] = { 0 };
         hsize_t offset[1] = { 0 };
         hsize_t count[1] = { 3 };
 
-        filetype = H5Tcopy(H5T_FORTRAN_S1);
-        H5Tset_size(filetype, 256);
-        memtype = H5Tcopy(H5T_C_S1);
-        status = H5Tset_size(memtype, 255);
+        if (!filetype.valid() || H5Tset_size(filetype, 256) < 0 ||
+            !memtype.valid() || H5Tset_size(memtype, 255) < 0) return false;
         std::string units;
 
         T_real trans_us_amp_sens_num_val = translate_back_sens_num<T_real>((int)us_amp_sens_num_val);
@@ -10179,15 +11123,15 @@ private:
 
         if (false == _open_h5_dataset<T_real>(STR_US_AMP, scalers_grp_id, 1, count, count, dset_us_id, dataspace_us_id))
         {
-            return;
+            return false;
         }
         if (false == _open_h5_dataset<T_real>(STR_DS_AMP, scalers_grp_id, 1, count, count, dset_ds_id, dataspace_ds_id))
         {
-            return;
+            return false;
         }
 
         count[0] = 1;
-        _create_memory_space(1, count, memoryspace_id);
+        if (!_create_memory_space(1, count, memoryspace_id)) return false;
         H5Sselect_hyperslab(dataspace_us_id, H5S_SELECT_SET, offset, NULL, count, NULL);
         status = _write_h5d<T_real>(dset_us_id, memoryspace_id, dataspace_us_id, H5P_DEFAULT, (void*)&trans_us_amp_sens_num_val);
 
@@ -10217,14 +11161,14 @@ private:
 
         if (false == _open_h5_dataset<T_real>(STR_US_AMP_NUM, scalers_grp_id, 1, count, count, dset_id, dataspace_id))
         {
-            return;
+            return false;
         }
         H5Sselect_hyperslab(dataspace_id, H5S_SELECT_SET, offset, NULL, count, NULL);
         status = _write_h5d<T_real>(dset_id, memoryspace_id, dataspace_id, H5P_DEFAULT, (void*)&us_amp_sens_num_val);
 
         if (false == _open_h5_dataset<T_real>(STR_DS_AMP_NUM, scalers_grp_id, 1, count, count, dset_id, dataspace_id))
         {
-            return;
+            return false;
         }
         status = _write_h5d<T_real>(dset_id, memoryspace_id, dataspace_id, H5P_DEFAULT, (void*)&ds_amp_sens_num_val);
 
@@ -10232,21 +11176,19 @@ private:
         us_amp_sens_unit_val.copy(tmp_char, 254);
         if (false == _open_h5_dataset(STR_US_AMP_UNIT, filetype, scalers_grp_id, 1, count, count, dset_id, dataspace_id))
         {
-            return;
+            return false;
         }
         status = H5Dwrite(dset_id, memtype, memoryspace_id, dataspace_id, H5P_DEFAULT, (void*)tmp_char);
+        if (status < 0) return false;
 
+        std::fill(std::begin(tmp_char), std::end(tmp_char), '\0');
         ds_amp_sens_unit_val.copy(tmp_char, 254);
         if (false == _open_h5_dataset(STR_DS_AMP_UNIT, filetype, scalers_grp_id, 1, count, count, dset_id, dataspace_id))
         {
-            return;
+            return false;
         }
         status = H5Dwrite(dset_id, memtype, memoryspace_id, dataspace_id, H5P_DEFAULT, (void*)tmp_char);
-
-
-        H5Tclose(filetype);
-        H5Tclose(memtype);
-
+        return status >= 0;
     }
     
     //-----------------------------------------------------------------------------

@@ -189,7 +189,7 @@ bool HDF5_IO::_open_h5_object(hid_t &id, H5_OBJECTS obj, std::stack<std::pair<hi
 
 //-----------------------------------------------------------------------------
 
-bool HDF5_IO::_open_or_create_group(const std::string name, hid_t parent_id, hid_t& out_id, bool log_error, bool close_on_fail)
+bool HDF5_IO::_open_or_create_group(const std::string name, hid_t parent_id, hid_t& out_id, bool log_error, [[maybe_unused]] bool close_on_fail)
 {
     out_id = H5Gopen(parent_id, name.c_str(), H5P_DEFAULT);
     if (out_id < 0)
@@ -200,10 +200,8 @@ bool HDF5_IO::_open_or_create_group(const std::string name, hid_t parent_id, hid
         {
             logE << "creating group " << name << "\n";
         }
-        if (close_on_fail)
-        {
-            _close_h5_objects(_global_close_map);
-        }
+        // Nothing was acquired by this helper, so do not drain the shared
+        // close stack and invalidate handles owned by an outer operation.
         return false;
     }
     _global_close_map.push({ out_id, H5O_GROUP });
@@ -214,8 +212,23 @@ bool HDF5_IO::_open_or_create_group(const std::string name, hid_t parent_id, hid
 
 bool HDF5_IO::_create_memory_space(int rank, const hsize_t* count, hid_t& out_id)
 {
+    out_id = -1;
+    if (rank <= 0 || rank > H5S_MAX_RANK || count == nullptr)
+    {
+        logE << "Invalid memory dataspace rank " << rank << "\n";
+        return false;
+    }
+    for (int i = 0; i < rank; ++i)
+    {
+        if (count[i] == 0)
+        {
+            logE << "Cannot create a memory dataspace with a zero extent\n";
+            return false;
+        }
+    }
+
     out_id = H5Screate_simple(rank, count, nullptr);
-    if (out_id > -1)
+    if (out_id >= 0)
     {
         _global_close_map.push({ out_id , H5O_DATASPACE });
         return true;
@@ -227,6 +240,33 @@ bool HDF5_IO::_create_memory_space(int rank, const hsize_t* count, hid_t& out_id
 
 bool HDF5_IO::_open_h5_dataset(const std::string& name, hid_t data_type, hid_t parent_id, int dims_size, const hsize_t* dims, const hsize_t* chunk_dims, hid_t& out_id, hid_t& out_dataspece)
 {
+    out_id = -1;
+    out_dataspece = -1;
+    if (dims_size < 1 || dims_size > 3 || dims == nullptr || chunk_dims == nullptr)
+    {
+        logE << "Invalid dimensions supplied for dataset " << name << "\n";
+        return false;
+    }
+    for (int i = 0; i < dims_size; ++i)
+    {
+        if (chunk_dims[i] == 0)
+        {
+            logE << "Dataset " << name << " has a zero chunk extent at dimension " << i << "\n";
+            return false;
+        }
+    }
+
+    const size_t close_base = _global_close_map.size();
+    auto unwind_new_handles = [this, close_base]()
+    {
+        while (_global_close_map.size() > close_base)
+        {
+            const auto obj = _global_close_map.top();
+            _global_close_map.pop();
+            h5_close_tracked(obj.first, obj.second);
+        }
+    };
+
     out_id = H5Dopen(parent_id, name.c_str(), H5P_DEFAULT);
     if (out_id < 0)
     {
@@ -247,12 +287,29 @@ bool HDF5_IO::_open_h5_dataset(const std::string& name, hid_t data_type, hid_t p
             return false;
         }
         out_dataspece = H5Screate_simple(dims_size, dims, max_dims);
+        if (out_dataspece < 0)
+        {
+            logE << "Could not create dataspace for dataset " << name << "\n";
+            return false;
+        }
         _global_close_map.push({ out_dataspece, H5O_DATASPACE });
 
         hid_t dcpl_id = H5Pcreate(H5P_DATASET_CREATE);
-        H5Pset_chunk(dcpl_id, dims_size, chunk_dims);
-        H5Pset_deflate(dcpl_id, 7);
+        if (dcpl_id < 0)
+        {
+            logE << "Could not create properties for dataset " << name << "\n";
+            unwind_new_handles();
+            out_dataspece = -1;
+            return false;
+        }
         _global_close_map.push({ dcpl_id, H5O_PROPERTY });
+        if (H5Pset_chunk(dcpl_id, dims_size, chunk_dims) < 0 || H5Pset_deflate(dcpl_id, 7) < 0)
+        {
+            logE << "Could not configure chunking/compression for dataset " << name << "\n";
+            unwind_new_handles();
+            out_dataspece = -1;
+            return false;
+        }
 
         out_id = H5Dcreate(parent_id, name.c_str(), data_type, out_dataspece, H5P_DEFAULT, dcpl_id, H5P_DEFAULT);
         if (out_id > -1)
@@ -260,45 +317,96 @@ bool HDF5_IO::_open_h5_dataset(const std::string& name, hid_t data_type, hid_t p
             _global_close_map.push({ out_id, H5O_DATASET });
             return true;
         }
+        logE << "Could not create dataset " << name << "\n";
+        unwind_new_handles();
+        out_id = -1;
+        out_dataspece = -1;
+        return false;
     }
     else
     {
-        //if we are opening, check the dim size to see if we have to expand to fit new counts size
+        // Grow existing datasets when needed, but never discard data by
+        // shrinking an extent to match a smaller caller request.
         _global_close_map.push({ out_id, H5O_DATASET });
         out_dataspece = H5Dget_space(out_id);
-        _global_close_map.push({ out_dataspece, H5O_DATASPACE });
-        hsize_t* tmp_dims = new hsize_t[dims_size];
-        int status_n = H5Sget_simple_extent_dims(out_dataspece, tmp_dims, NULL);
-        if (status_n > -1)
+        if (out_dataspece < 0)
         {
-            bool expand = false;
-            for (size_t i = 0; i < dims_size; i++)
+            logE << "Could not inspect dataset " << name << "\n";
+            unwind_new_handles();
+            out_id = -1;
+            return false;
+        }
+        _global_close_map.push({ out_dataspece, H5O_DATASPACE });
+
+        const int actual_rank = H5Sget_simple_extent_ndims(out_dataspece);
+        if (actual_rank != dims_size)
+        {
+            logE << "Dataset " << name << " has rank " << actual_rank
+                 << ", expected " << dims_size << "\n";
+            unwind_new_handles();
+            out_id = -1;
+            out_dataspece = -1;
+            return false;
+        }
+
+        std::vector<hsize_t> current_dims(static_cast<size_t>(dims_size));
+        std::vector<hsize_t> maximum_dims(static_cast<size_t>(dims_size));
+        if (H5Sget_simple_extent_dims(out_dataspece, current_dims.data(), maximum_dims.data()) != dims_size)
+        {
+            logE << "Could not read dimensions for dataset " << name << "\n";
+            unwind_new_handles();
+            out_id = -1;
+            out_dataspece = -1;
+            return false;
+        }
+
+        bool expand = false;
+        std::vector<hsize_t> target_dims = current_dims;
+        for (int i = 0; i < dims_size; ++i)
+        {
+            if (dims[i] > current_dims[static_cast<size_t>(i)])
             {
-                if (tmp_dims[i] != dims[i])
+                if (maximum_dims[static_cast<size_t>(i)] != H5S_UNLIMITED &&
+                    dims[i] > maximum_dims[static_cast<size_t>(i)])
                 {
-                    expand = true;
-                    break;
-                }
-            }
-            if (expand)
-            {
-                herr_t err = H5Dset_extent(out_id, dims);
-                if (err != 0)
-                {
-                    logE << "Failed to extend dim [" << name << "] from " << tmp_dims << " to " << dims << " \n";
-                    delete[]tmp_dims;
+                    logE << "Requested extent exceeds maximum for dataset " << name
+                         << " at dimension " << i << "\n";
+                    unwind_new_handles();
+                    out_id = -1;
+                    out_dataspece = -1;
                     return false;
                 }
-                out_dataspece = H5Dget_space(out_id);
-                _global_close_map.push({ out_dataspece, H5O_DATASPACE });
+                target_dims[static_cast<size_t>(i)] = dims[i];
+                expand = true;
             }
         }
-        delete[]tmp_dims;
+
+        if (expand)
+        {
+            // H5Dset_extent invalidates the old dataspace; close and remove
+            // it before returning the refreshed dataspace to the caller.
+            _global_close_map.pop();
+            h5_close_tracked(out_dataspece, H5O_DATASPACE);
+            out_dataspece = -1;
+            if (H5Dset_extent(out_id, target_dims.data()) < 0)
+            {
+                logE << "Failed to extend dataset " << name << "\n";
+                unwind_new_handles();
+                out_id = -1;
+                return false;
+            }
+            out_dataspece = H5Dget_space(out_id);
+            if (out_dataspece < 0)
+            {
+                logE << "Could not refresh dataspace for dataset " << name << "\n";
+                unwind_new_handles();
+                out_id = -1;
+                return false;
+            }
+            _global_close_map.push({ out_dataspece, H5O_DATASPACE });
+        }
         return true;
     }
-
-    _close_h5_objects(_global_close_map);
-    return false;
 }
 
 //-----------------------------------------------------------------------------
@@ -443,63 +551,36 @@ bool HDF5_IO::end_save_seq(bool loginfo)
 		}
         H5Fflush(_cur_file_id, H5F_SCOPE_LOCAL);
 
-        ssize_t obj_cnt = H5Fget_obj_count( _cur_file_id, H5F_OBJ_DATASET | H5F_OBJ_LOCAL );
-        if(obj_cnt > 0)
+        auto close_open_objects = [this](unsigned int object_type, H5_OBJECTS tracked_type, const char* label)
         {
-            logI<<"closing forgotten datasets: "<<obj_cnt<<"\n";
-            hid_t* objs = new hid_t[obj_cnt];
-            if( H5Fget_obj_ids( _cur_file_id, H5F_OBJ_DATASET, (size_t)-1, objs ) > -1)
+            const unsigned int mask = object_type | H5F_OBJ_LOCAL;
+            const ssize_t obj_cnt = H5Fget_obj_count(_cur_file_id, mask);
+            if (obj_cnt <= 0)
             {
-                for(int i=0; i<obj_cnt; i++)
-                {
-                    H5Dclose(objs[i]);
-                }
+                return;
             }
-            delete [] objs;
-        }
-        obj_cnt = H5Fget_obj_count( _cur_file_id, H5F_OBJ_GROUP | H5F_OBJ_LOCAL );
-        if(obj_cnt > 0)
-        {
-            logI<<"closing forgotten groups: "<<obj_cnt<<"\n";
-            hid_t* objs = new hid_t[obj_cnt];
-            if( H5Fget_obj_ids( _cur_file_id, H5F_OBJ_GROUP, (size_t)-1, objs ) > -1)
+
+            logI << "closing forgotten " << label << ": " << obj_cnt << "\n";
+            std::vector<hid_t> objects(static_cast<size_t>(obj_cnt));
+            const ssize_t returned = H5Fget_obj_ids(_cur_file_id, mask, objects.size(), objects.data());
+            if (returned < 0)
             {
-                for(int i=0; i<obj_cnt; i++)
-                {
-                    H5Gclose(objs[i]);
-                }
+                logW << "Could not enumerate forgotten " << label << "\n";
+                return;
             }
-            delete [] objs;
-        }
-        obj_cnt = H5Fget_obj_count( _cur_file_id, H5F_OBJ_DATATYPE | H5F_OBJ_LOCAL );
-        if(obj_cnt > 0)
-        {
-            logI<<"closing forgotten datatypes: "<<obj_cnt<<"\n";
-            hid_t* objs = new hid_t[obj_cnt];
-            if( H5Fget_obj_ids( _cur_file_id, H5F_OBJ_DATATYPE, (size_t)-1, objs ) > -1)
+
+            for (ssize_t i = 0; i < returned; ++i)
             {
-                for(int i=0; i<obj_cnt; i++)
-                {
-                    H5Tclose(objs[i]);
-                }
+                h5_close_tracked(objects[static_cast<size_t>(i)], tracked_type);
             }
-            delete [] objs;
-        }
-        obj_cnt = H5Fget_obj_count( _cur_file_id, H5F_OBJ_ATTR | H5F_OBJ_LOCAL );
-        if(obj_cnt > 0)
-        {
-            logI<<"closing forgotten attributes: "<<obj_cnt<<"\n";
-            hid_t* objs = new hid_t[obj_cnt];
-            if( H5Fget_obj_ids( _cur_file_id, H5F_OBJ_ATTR, (size_t)-1, objs ) > -1)
-            {
-                for(int i=0; i<obj_cnt; i++)
-                {
-                    H5Aclose(objs[i]);
-                }
-            }
-            delete [] objs;
-        }
-        obj_cnt = H5Fget_obj_count( _cur_file_id, H5F_OBJ_ALL | H5F_OBJ_LOCAL );
+        };
+
+        close_open_objects(H5F_OBJ_DATASET, H5O_DATASET, "datasets");
+        close_open_objects(H5F_OBJ_GROUP, H5O_GROUP, "groups");
+        close_open_objects(H5F_OBJ_DATATYPE, H5O_DATATYPE, "datatypes");
+        close_open_objects(H5F_OBJ_ATTR, H5O_ATTRIBUTE, "attributes");
+
+        const ssize_t obj_cnt = H5Fget_obj_count(_cur_file_id, H5F_OBJ_ALL | H5F_OBJ_LOCAL);
         if(obj_cnt > 1) //file is still open
         {
             logW<<"**** did not close total objects "<<obj_cnt<<"\n";
@@ -541,6 +622,12 @@ bool HDF5_IO::copy_to_raw_grp(const std::string filename, const std::string src_
     }
 
     hid_t ocpypl_id = H5Pcreate(H5P_OBJECT_COPY);
+    if (ocpypl_id < 0)
+    {
+        logW << "Could not create copy properties for " << filename << "\n";
+        _close_h5_objects(close_map);
+        return false;
+    }
     close_map.push({ ocpypl_id, H5O_PROPERTY });
 
     if (false == _open_h5_object(src_grp_id, H5O_GROUP, close_map, "/", src_file_id, false))
@@ -557,9 +644,11 @@ bool HDF5_IO::copy_to_raw_grp(const std::string filename, const std::string src_
     }
     //copy /entry to /MAPS/raw
     herr_t status = H5Ocopy(src_grp_id, src_path.c_str(), maps_grp_id, "Raw", ocpypl_id, H5P_DEFAULT);
-    if (status > 0)
+    if (status < 0)
     {
-        logW << "Failed to copy from /entry to /MAPS/Raw\n";
+        logW << "Failed to copy " << src_path << " to /MAPS/Raw\n";
+        _close_h5_objects(close_map);
+        return false;
     }
     _close_h5_objects(close_map);
     return true;
@@ -569,6 +658,7 @@ bool HDF5_IO::copy_to_raw_grp(const std::string filename, const std::string src_
 
 bool HDF5_IO::_save_extras(hid_t scan_grp_id, std::vector<data_struct::Extra_PV>* extra_pvs)
 {
+    Global_Close_Scope close_scope(_global_close_map);
     hid_t memoryspace_id = -1;
     herr_t status = -1;
     hid_t dataspace_desc_id, dataspace_unit_id, dataspace_val_id, dataspace_id;
@@ -625,7 +715,7 @@ bool HDF5_IO::_save_extras(hid_t scan_grp_id, std::vector<data_struct::Extra_PV>
         count[0] = 1;
         _create_memory_space(1, count, memoryspace_id);
 
-        for (int16_t i = 0; i < extra_pvs->size(); i++)
+        for (size_t i = 0; i < extra_pvs->size(); i++)
         {
             offset[0] = i;
             data_struct::Extra_PV pv = extra_pvs->at(i);
@@ -683,6 +773,7 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
 
     hid_t ocpypl_id, status, src_maps_grp_id, src_analyzed_grp_id, dst_fit_grp_id, src_quant_grp_id, dst_quant_grp_id;
     std::vector<hid_t> hdf5_file_ids;
+    bool generated = false;
     std::string group_name = "";
     auto close_input_files = [&hdf5_file_ids]()
     {
@@ -876,7 +967,9 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
             {
                 int num_standards = 0;
                 hid_t dspace = H5Dget_space(num_stand_id);
-                if (dspace >= 0 && H5Dread(num_stand_id, H5T_NATIVE_INT, dspace, dspace, H5P_DEFAULT, &num_standards) > -1 &&
+                H5Space scalar_space(H5Screate(H5S_SCALAR));
+                if (dspace >= 0 && H5Sget_simple_extent_npoints(dspace) == 1 && scalar_space.valid() &&
+                    H5Dread(num_stand_id, H5T_NATIVE_INT, scalar_space, dspace, H5P_DEFAULT, &num_standards) > -1 &&
                     num_standards >= 0 && num_standards <= 10000)
                 {
                     for (int i = 0; i < num_standards; i++)
@@ -919,6 +1012,7 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
         H5Gclose(dst_maps_grp_id);
         _cur_file_id = file_id;
         end_save_seq();
+        generated = true;
     }
     else
     {
@@ -935,7 +1029,7 @@ bool HDF5_IO::generate_avg(std::string avg_filename, std::vector<std::string> fi
 
     _cur_file_id = saved_file_id;
 
-    return true;
+    return generated;
 }
 
 //-----------------------------------------------------------------------------
@@ -1074,27 +1168,15 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                 //read in partial dataset at a time by chunks.
                 hsize_t* offset = new hsize_t[rank];
                 hsize_t* chunk_dims = new hsize_t[rank];
-                unsigned long chunk_total = 1;
-                error = H5Pget_chunk(props, rank, chunk_dims);
-                if (error < 0)
-                {
-                    for (int i = 0; i < rank; i++)
-                    {
-                        offset[i] = 0;
-                    }
-                    chunk_total *= dims_in[0];
-                    chunk_dims[0] = dims_in[0];
-                    chunk_dims[1] = 1;
-                    chunk_dims[2] = 1;
-                }
-                else
-                {
-                    for (int i = 0; i < rank; i++)
-                    {
-                        offset[i] = 0;
-                        chunk_total *= chunk_dims[i];
-                    }
-                }
+                for (int i = 0; i < rank; i++) offset[i] = 0;
+                // Process one complete spectrum at a time. The dataset's
+                // storage chunk is not necessarily [channels,1,1], and using
+                // it directly here used to skip channel chunks or select past
+                // spatial edges.
+                chunk_dims[0] = dims_in[0];
+                chunk_dims[1] = 1;
+                chunk_dims[2] = 1;
+                const hsize_t chunk_total = dims_in[0];
                 data_struct::ArrayTr<double> buffer1(chunk_total); //don't need to zero because we are reading in full buffer
                 data_struct::ArrayTr<double> buffer2(chunk_total); //don't need to zero because we are reading in full buffer
 
@@ -1105,12 +1187,14 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                     {
                         offset[1] = w;
                         offset[2] = h;
-                        float divisor = 1.0;
+                        float divisor = 0.0;
+                        buffer1.setZero();
                         H5Sselect_hyperslab(dataspace_id, H5S_SELECT_SET, offset, nullptr, chunk_dims, nullptr);
                         error = H5Dread(dset_id, H5T_NATIVE_DOUBLE, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer1.data());
                         if (error > -1)
                         {
                             buffer1 = buffer1.unaryExpr([](double v) { return std::isfinite(v) ? v : (double)0.0; });
+                            divisor = 1.0;
                         }
                         for (long unsigned int k = 0; k < analysis_ids.size(); k++)
                         {
@@ -1130,12 +1214,15 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                             }
                         }
 
-                        if (avg)
+                        if (avg && divisor > 0.0)
                         {
                             buffer1 /= divisor;
                         }
 
-                        error = H5Dwrite(dst_dset_id, H5T_NATIVE_DOUBLE, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer1.data());
+                        if (divisor > 0.0)
+                        {
+                            error = H5Dwrite(dst_dset_id, H5T_NATIVE_DOUBLE, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer1.data());
+                        }
                     }
                 }
                 delete[] offset;
@@ -1147,15 +1234,23 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                 //read in the whole dataset
                 data_struct::ArrayTr<double> buffer1(total);
                 data_struct::ArrayTr<double> buffer2(total);
-                float divisor = 1.0;
-                error = H5Dread(dset_id, H5T_NATIVE_DOUBLE, dataspace_id, dataspace_id, H5P_DEFAULT, buffer1.data());
+                H5Space memoryspace_id(H5Screate_simple(rank, dims_in, nullptr));
+                if (!memoryspace_id.valid())
+                {
+                    logE << "creating packed memory space for " << full_hdf5_path << "\n";
+                    buffer1.setZero();
+                }
+                float divisor = 0.0;
+                buffer1.setZero();
+                error = memoryspace_id.valid() ? H5Dread(dset_id, H5T_NATIVE_DOUBLE, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer1.data()) : -1;
                 if (error > -1)
                 {
                     buffer1 = buffer1.unaryExpr([](double v) { return std::isfinite(v) ? v : (double)0.0; });
+                    divisor = 1.0;
                 }
                 for (long unsigned int k = 0; k < analysis_ids.size(); k++)
                 {
-                    error = H5Dread(analysis_ids[k], H5T_NATIVE_DOUBLE, dataspace_id, dataspace_id, H5P_DEFAULT, buffer2.data());
+                    error = memoryspace_id.valid() ? H5Dread(analysis_ids[k], H5T_NATIVE_DOUBLE, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer2.data()) : -1;
                     if (error > -1)
                     {
                         buffer2 = buffer2.unaryExpr([](double v) { return std::isfinite(v) ? v : (double)0.0; });
@@ -1168,13 +1263,16 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                     }
                 }
 
-                if (avg)
+                if (avg && divisor > 0.0)
                 {
                     buffer1 /= divisor;
                 }
 
                 //hid_t dst_dset_id = H5Dopen2(dst_fit_grp_id, dataset_name.c_str(), H5P_DEFAULT);
-                error = H5Dwrite(dst_dset_id, H5T_NATIVE_DOUBLE, dataspace_id, dataspace_id, H5P_DEFAULT, buffer1.data());
+                if (divisor > 0.0)
+                {
+                    error = H5Dwrite(dst_dset_id, H5T_NATIVE_DOUBLE, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer1.data());
+                }
             }
         }
         else  //else float
@@ -1184,27 +1282,11 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                 //read in partial dataset at a time by chunks.
                 hsize_t* offset = new hsize_t[rank];
                 hsize_t* chunk_dims = new hsize_t[rank];
-                unsigned long chunk_total = 1;
-                error = H5Pget_chunk(props, rank, chunk_dims);
-                if (error < 0)
-                {
-                    for (int i = 0; i < rank; i++)
-                    {
-                        offset[i] = 0;
-                    }
-                    chunk_total *= dims_in[0];
-                    chunk_dims[0] = dims_in[0];
-                    chunk_dims[1] = 1;
-                    chunk_dims[2] = 1;
-                }
-                else
-                {
-                    for (int i = 0; i < rank; i++)
-                    {
-                        offset[i] = 0;
-                        chunk_total *= chunk_dims[i];
-                    }
-                }
+                for (int i = 0; i < rank; i++) offset[i] = 0;
+                chunk_dims[0] = dims_in[0];
+                chunk_dims[1] = 1;
+                chunk_dims[2] = 1;
+                const hsize_t chunk_total = dims_in[0];
                 data_struct::ArrayTr<float> buffer1(chunk_total); //don't need to zero because we are reading in full buffer
                 data_struct::ArrayTr<float> buffer2(chunk_total); //don't need to zero because we are reading in full buffer
 
@@ -1215,12 +1297,14 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                     {
                         offset[1] = w;
                         offset[2] = h;
-                        float divisor = 1.0;
+                        float divisor = 0.0;
+                        buffer1.setZero();
                         H5Sselect_hyperslab(dataspace_id, H5S_SELECT_SET, offset, nullptr, chunk_dims, nullptr);
                         error = H5Dread(dset_id, H5T_NATIVE_FLOAT, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer1.data());
                         if (error > -1)
                         {
                             buffer1 = buffer1.unaryExpr([](float v) { return std::isfinite(v) ? v : (float)0.0; });
+                            divisor = 1.0;
                         }
                         for (long unsigned int k = 0; k < analysis_ids.size(); k++)
                         {
@@ -1240,12 +1324,15 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                             }
                         }
 
-                        if (avg)
+                        if (avg && divisor > 0.0)
                         {
                             buffer1 /= divisor;
                         }
 
-                        error = H5Dwrite(dst_dset_id, H5T_NATIVE_FLOAT, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer1.data());
+                        if (divisor > 0.0)
+                        {
+                            error = H5Dwrite(dst_dset_id, H5T_NATIVE_FLOAT, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer1.data());
+                        }
                     }
                 }
                 delete[] offset;
@@ -1257,15 +1344,18 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                 //read in the whole dataset
                 data_struct::ArrayTr<float> buffer1(total);
                 data_struct::ArrayTr<float> buffer2(total);
-                float divisor = 1.0;
-                error = H5Dread(dset_id, H5T_NATIVE_FLOAT, dataspace_id, dataspace_id, H5P_DEFAULT, buffer1.data());
+                H5Space memoryspace_id(H5Screate_simple(rank, dims_in, nullptr));
+                float divisor = 0.0;
+                buffer1.setZero();
+                error = memoryspace_id.valid() ? H5Dread(dset_id, H5T_NATIVE_FLOAT, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer1.data()) : -1;
                 if (error > -1)
                 {
                     buffer1 = buffer1.unaryExpr([](float v) { return std::isfinite(v) ? v : (float)0.0; });
+                    divisor = 1.0;
                 }
                 for (long unsigned int k = 0; k < analysis_ids.size(); k++)
                 {
-                    error = H5Dread(analysis_ids[k], H5T_NATIVE_FLOAT, dataspace_id, dataspace_id, H5P_DEFAULT, buffer2.data());
+                    error = memoryspace_id.valid() ? H5Dread(analysis_ids[k], H5T_NATIVE_FLOAT, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer2.data()) : -1;
                     if (error > -1)
                     {
                         buffer2 = buffer2.unaryExpr([](float v) { return std::isfinite(v) ? v : (float)0.0; });
@@ -1278,13 +1368,16 @@ void HDF5_IO::_gen_average(std::string full_hdf5_path, std::string dataset_name,
                     }
                 }
 
-                if (avg)
+                if (avg && divisor > 0.0)
                 {
                     buffer1 /= divisor;
                 }
 
                 //hid_t dst_dset_id = H5Dopen2(dst_fit_grp_id, dataset_name.c_str(), H5P_DEFAULT);
-                error = H5Dwrite(dst_dset_id, H5T_NATIVE_FLOAT, dataspace_id, dataspace_id, H5P_DEFAULT, buffer1.data());
+                if (divisor > 0.0)
+                {
+                    error = H5Dwrite(dst_dset_id, H5T_NATIVE_FLOAT, memoryspace_id, dataspace_id, H5P_DEFAULT, buffer1.data());
+                }
             }
         }
 		
@@ -1436,8 +1529,23 @@ void HDF5_IO::update_theta(std::string dataset_file, std::string theta_pv_str)
 	hid_t name_space = H5Dget_space(extra_names);
     close_map.push({ name_space, H5O_DATASPACE });
 	hid_t name_type = H5Dget_type(extra_names);
-    close_map.push({ name_type, H5O_DATASPACE });
-	H5Sget_simple_extent_dims(name_space, &dims_in[0], nullptr);
+	close_map.push({ name_type, H5O_DATATYPE });
+	hid_t value_space = H5Dget_space(extra_values);
+	close_map.push({ value_space, H5O_DATASPACE });
+	H5Type string_mem_type(H5Tcopy(H5T_C_S1));
+	if (theta_space < 0 || name_space < 0 || value_space < 0 || name_type < 0 ||
+		H5Sget_simple_extent_ndims(name_space) != 1 ||
+		H5Sget_simple_extent_ndims(value_space) != 1 ||
+		H5Sget_simple_extent_npoints(theta_space) != 1 ||
+		H5Tget_class(name_type) != H5T_STRING || H5Tis_variable_str(name_type) > 0 ||
+		!string_mem_type.valid() || H5Tset_size(string_mem_type, sizeof(tmp_char)) < 0 ||
+		H5Sget_simple_extent_dims(name_space, &dims_in[0], nullptr) < 0 ||
+		H5Sget_simple_extent_npoints(value_space) != static_cast<hssize_t>(dims_in[0]))
+	{
+		logW << "Invalid theta/Extra_PVs dataset layout in " << dataset_file << "\n";
+		_close_h5_objects(close_map);
+		return;
+	}
 	hid_t memoryspace_id = H5Screate_simple(1, count_1d, nullptr);
 	close_map.push({ memoryspace_id, H5O_DATASPACE });
 
@@ -1448,17 +1556,22 @@ void HDF5_IO::update_theta(std::string dataset_file, std::string theta_pv_str)
 
 		offset_1d[0] = i;
 		H5Sselect_hyperslab(name_space, H5S_SELECT_SET, offset_1d, nullptr, count_1d, nullptr);
-		rerror = H5Dread(extra_names, name_type, memoryspace_id, name_space, H5P_DEFAULT, (void*)tmp_char);
+		rerror = H5Dread(extra_names, string_mem_type, memoryspace_id, name_space, H5P_DEFAULT, (void*)tmp_char);
+		if (rerror < 0) continue;
+		tmp_char[sizeof(tmp_char) - 1] = '\0';
 
-		std::string value(tmp_char, 255);
-		value.erase(std::remove_if(value.begin(), value.end(), ::isspace), value.end());
+		std::string value(tmp_char);
+		value.erase(std::remove_if(value.begin(), value.end(), [](unsigned char c) { return std::isspace(c); }), value.end());
 		if (theta_pv_str == value)
 		{
 			for (int z = 0; z < 256; z++)
 				tmp_char[z] = 0;
-			rerror = H5Dread(extra_values, name_type, memoryspace_id, name_space, H5P_DEFAULT, (void*)tmp_char);
+			H5Sselect_hyperslab(value_space, H5S_SELECT_SET, offset_1d, nullptr, count_1d, nullptr);
+			rerror = H5Dread(extra_values, string_mem_type, memoryspace_id, value_space, H5P_DEFAULT, (void*)tmp_char);
+			if (rerror < 0) break;
+			tmp_char[sizeof(tmp_char) - 1] = '\0';
 			theta_value = atof(tmp_char);
-			rerror = H5Dwrite(theta_id, H5T_NATIVE_FLOAT, memoryspace_id, theta_space, H5P_DEFAULT, (void*)&theta_value);
+			rerror = H5Dwrite(theta_id, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, (void*)&theta_value);
 			break;
 		}
 
@@ -1473,6 +1586,7 @@ void HDF5_IO::update_theta(std::string dataset_file, std::string theta_pv_str)
 void HDF5_IO::update_amps(std::string dataset_file, std::string us_amp_str, std::string ds_amp_str)
 {
 	std::lock_guard<std::mutex> lock(_mutex);
+	Global_Close_Scope close_scope(_global_close_map);
 	hid_t file_id, us_amp_id, us_amp_num_id, ds_amp_id, ds_amp_num_id;
 
 	hsize_t offset_1d[1] = { 2 };
@@ -1513,6 +1627,7 @@ void HDF5_IO::update_amps(std::string dataset_file, std::string us_amp_str, std:
 		rerror = H5Dwrite(us_amp_id, H5T_NATIVE_FLOAT, memoryspace_id, amp_space, H5P_DEFAULT, (void*)&us_amp_value);
 	}
 
+	count_1d[0] = 3;
     if (false == _open_h5_dataset("/MAPS/Scalers/ds_amp", H5T_NATIVE_FLOAT, file_id, 1, count_1d, count_1d, ds_amp_id, amp_space_id))
     {
         logE << "Error creating " << "/MAPS/Scalers/ds_amp" << "\n";
@@ -1564,8 +1679,6 @@ void HDF5_IO::update_amps(std::string dataset_file, std::string us_amp_str, std:
 		H5Sselect_hyperslab(amp_space, H5S_SELECT_SET, offset_1d, nullptr, count_1d, nullptr);
 		rerror = H5Dwrite(ds_amp_num_id, H5T_NATIVE_FLOAT, memoryspace_id, amp_space, H5P_DEFAULT, (void*)&ds_amp_value);
 	}
-
-	_close_h5_objects(_global_close_map);
 
 }
 
@@ -1900,10 +2013,11 @@ void HDF5_IO::_add_v9_quant(hid_t file_id,
 							std::string quant_str,
 							std::string new_loc)
 {
-    hid_t filetype = H5Tcopy(H5T_FORTRAN_S1);
+    Global_Close_Scope close_scope(_global_close_map);
+    H5Type filetype(H5Tcopy(H5T_FORTRAN_S1));
     H5Tset_size(filetype, 256);
-    hid_t memtype = H5Tcopy(H5T_C_S1);
-    H5Tset_size(memtype, 255);
+    H5Type memtype(H5Tcopy(H5T_C_S1));
+    H5Tset_size(memtype, 256);
 	char tmp_char1[256] = { 0 };
 
     //create quantification dataset. In v9 the array starts at element Z 10 insead of element Z 1
@@ -1923,14 +2037,15 @@ void HDF5_IO::_add_v9_quant(hid_t file_id,
 	if (quant_dset < 0)
 	{
 		quant_dset = H5Dopen(file_id, new_loc.c_str(), H5P_DEFAULT);
+		if (quant_dset > -1) _global_close_map.push({quant_dset, H5O_DATASET});
 	}
     if(quant_dset > -1 && cc_current > -1 && cc_us_ic > -1 && cc_ds_ic > -1)
     {
 		hid_t chan_units = H5Dopen(file_id, "/MAPS/channel_units", H5P_DEFAULT);
         //share the space between sr_current, us_ic, and ds_ic
-        hid_t cc_space = H5Dget_space(cc_current);
-        hid_t us_space = H5Dget_space(cc_us_ic);
-        hid_t ds_space = H5Dget_space(cc_ds_ic);
+		H5Space cc_space(H5Dget_space(cc_current));
+        H5Space us_space(H5Dget_space(cc_us_ic));
+        H5Space ds_space(H5Dget_space(cc_ds_ic));
         
         hsize_t count_1d[1] = {1};
         hsize_t count_2d[2] = {1,1};
@@ -1938,24 +2053,23 @@ void HDF5_IO::_add_v9_quant(hid_t file_id,
         hsize_t offset_1d[1] = {0};
         hsize_t offset_2d[2] = {0,0};
         hsize_t offset_3d[3] = {0,0,0};
-        hid_t memoryspace_id = H5Screate_simple(1, count_1d, nullptr);
-        char sr_current_carr[255] = "SRCURRENT";
-        char us_ic_carr[255];
-        char ds_ic_carr[255];
+        H5Space memoryspace_id(H5Screate_simple(1, count_1d, nullptr));
+        char sr_current_carr[256] = "SRCURRENT";
+        char us_ic_carr[256] = {0};
+        char ds_ic_carr[256] = {0};
         float real_val = 0.0;
         hid_t err;
 
         STR_US_IC.copy(us_ic_carr, 254);
         STR_DS_IC.copy(ds_ic_carr, 254);
 
-        count_1d[0] = 3;
         hid_t quant_names_dset;
         hid_t quant_name_space;
-        count_1d[0] = 1;
+        hsize_t names_dims[1] = {3};
         //save quant_names to know what each index is
         new_loc += "_names";
 
-        if (false == _open_h5_dataset(new_loc, filetype, file_id, 1, count_1d, count_1d, quant_names_dset, quant_name_space))
+        if (false == _open_h5_dataset(new_loc, filetype, file_id, 1, names_dims, names_dims, quant_names_dset, quant_name_space))
         {
             logE << "Error creating " << new_loc << "\n";
         }
@@ -1963,15 +2077,15 @@ void HDF5_IO::_add_v9_quant(hid_t file_id,
         {
             offset_1d[0] = 0;
             H5Sselect_hyperslab(quant_name_space, H5S_SELECT_SET, offset_1d, nullptr, count_1d, nullptr);
-            H5Dwrite(quant_names_dset, filetype, memoryspace_id, quant_name_space, H5P_DEFAULT, (void*)sr_current_carr);
+            H5Dwrite(quant_names_dset, memtype, memoryspace_id, quant_name_space, H5P_DEFAULT, (void*)sr_current_carr);
 
             offset_1d[0] = 1;
             H5Sselect_hyperslab(quant_name_space, H5S_SELECT_SET, offset_1d, nullptr, count_1d, nullptr);
-            H5Dwrite(quant_names_dset, filetype, memoryspace_id, quant_name_space, H5P_DEFAULT, (void*)us_ic_carr);
+            H5Dwrite(quant_names_dset, memtype, memoryspace_id, quant_name_space, H5P_DEFAULT, (void*)us_ic_carr);
 
             offset_1d[0] = 2;
             H5Sselect_hyperslab(quant_name_space, H5S_SELECT_SET, offset_1d, nullptr, count_1d, nullptr);
-            H5Dwrite(quant_names_dset, filetype, memoryspace_id, quant_name_space, H5P_DEFAULT, (void*)ds_ic_carr);
+            H5Dwrite(quant_names_dset, memtype, memoryspace_id, quant_name_space, H5P_DEFAULT, (void*)ds_ic_carr);
         }
         //reset back
         offset_1d[0] = 0;
@@ -1987,6 +2101,7 @@ void HDF5_IO::_add_v9_quant(hid_t file_id,
             {
                 std::string el_name_str = std::string(tmp_char);
                 size_t underscore_idx = el_name_str.find("_");
+                offset_2d[0] = 0;
                 //can check if > 0 instead of -1 since it shouldn't start with an '_'
                 if (underscore_idx != std::string::npos && underscore_idx+1 < el_name_str.length())
                 {
@@ -2032,8 +2147,8 @@ void HDF5_IO::_add_v9_quant(hid_t file_id,
                     //change /MAPS/channel_units from cts/s to ug/cm2 for the first 3 of 4 in dim[0]
                     if (chan_units > -1)
                     {
-                        hid_t unit_type = H5Dget_type(chan_units);
-                        hid_t unit_space = H5Dget_space(chan_units);
+                        H5Type unit_type(H5Dget_type(chan_units));
+                        H5Space unit_space(H5Dget_space(chan_units));
                         std::string update = "ug/cm2";
                         for (int z = 0; z < 256; z++)
                         {
@@ -2047,7 +2162,7 @@ void HDF5_IO::_add_v9_quant(hid_t file_id,
                                 offset_2d[0] = i;
                                 offset_2d[1] = j;
                                 H5Sselect_hyperslab(unit_space, H5S_SELECT_SET, offset_2d, nullptr, count_2d, nullptr);
-                                H5Dwrite(chan_units, unit_type, memoryspace_id, unit_space, H5P_DEFAULT, (void*)tmp_char1);
+                                H5Dwrite(chan_units, memtype, memoryspace_id, unit_space, H5P_DEFAULT, (void*)tmp_char1);
                             }
                         }
                     }
@@ -2077,6 +2192,7 @@ void HDF5_IO::_add_v9_quant(hid_t file_id,
 
 void HDF5_IO::_add_extra_pvs(hid_t file_id, std::string group_name)
 {
+	Global_Close_Scope close_scope(_global_close_map);
 	char tmp_char[256] = { 0 };
     //open scan extras and create 4xN array
     hid_t extra_names = H5Dopen(file_id, "/MAPS/Scan/Extra_PVs/Names", H5P_DEFAULT);
@@ -2097,26 +2213,48 @@ void HDF5_IO::_add_extra_pvs(hid_t file_id, std::string group_name)
     {
         hid_t name_space = H5Dget_space(extra_names);
         _global_close_map.push({name_space, H5O_DATASPACE});
-        int rank = H5Sget_simple_extent_ndims(name_space);
-        hsize_t* dims_in = new hsize_t[rank];
-        H5Sget_simple_extent_dims(name_space, &dims_in[0], nullptr);
-        hsize_t extra_pv_dims[2];
-        extra_pv_dims[0] = 4;
-        extra_pv_dims[1] = dims_in[0];
+        hid_t unit_space = H5Dget_space(extra_units);
+        hid_t value_space = H5Dget_space(extra_values);
+        hid_t desc_space = H5Dget_space(extra_desc);
+        if (unit_space > -1) _global_close_map.push({unit_space, H5O_DATASPACE});
+        if (value_space > -1) _global_close_map.push({value_space, H5O_DATASPACE});
+        if (desc_space > -1) _global_close_map.push({desc_space, H5O_DATASPACE});
+
+        hsize_t name_count = 0;
+        if (name_space < 0 || unit_space < 0 || value_space < 0 || desc_space < 0 ||
+            H5Sget_simple_extent_ndims(name_space) != 1 ||
+            H5Sget_simple_extent_dims(name_space, &name_count, nullptr) < 0 || name_count == 0 ||
+            H5Sget_simple_extent_npoints(unit_space) != static_cast<hssize_t>(name_count) ||
+            H5Sget_simple_extent_npoints(value_space) != static_cast<hssize_t>(name_count) ||
+            H5Sget_simple_extent_npoints(desc_space) != static_cast<hssize_t>(name_count))
+        {
+            logW << "Invalid Extra_PVs dimensions; skipping v9 extra_pvs conversion\n";
+            return;
+        }
+        hsize_t extra_pv_dims[2] = {4, name_count};
 
         hid_t file_space = H5Screate_simple(2, &extra_pv_dims[0], &extra_pv_dims[0]);
         _global_close_map.push({file_space, H5O_DATASPACE});
 
         hid_t name_type = H5Dget_type(extra_names);
         _global_close_map.push({name_type, H5O_DATATYPE});
+        H5Type memory_type(H5Tcopy(H5T_C_S1));
+        if (name_type < 0 || H5Tget_class(name_type) != H5T_STRING || H5Tis_variable_str(name_type) > 0 ||
+            !memory_type.valid() || H5Tset_size(memory_type, sizeof(tmp_char)) < 0)
+        {
+            logW << "Unsupported Extra_PVs string type; skipping v9 conversion\n";
+            return;
+        }
         std::string extra_pvs_str = group_name + "/extra_pvs";
         std::string extra_pvs_as_csv_str = group_name + "/extra_pvs_as_csv";
         hid_t extra_pvs = H5Dcreate1(file_id, extra_pvs_str.c_str(), name_type, file_space, H5P_DEFAULT);
+        if (extra_pvs < 0) extra_pvs = H5Dopen2(file_id, extra_pvs_str.c_str(), H5P_DEFAULT);
         if(extra_pvs > -1)
         {
             _global_close_map.push({extra_pvs, H5O_DATASET});
         }
         hid_t extra_pvs_as_csv = H5Dcreate1(file_id, extra_pvs_as_csv_str.c_str(), name_type, name_space, H5P_DEFAULT);
+        if (extra_pvs_as_csv < 0) extra_pvs_as_csv = H5Dopen2(file_id, extra_pvs_as_csv_str.c_str(), H5P_DEFAULT);
         if(extra_pvs_as_csv > -1)
         {
             _global_close_map.push({extra_pvs_as_csv, H5O_DATASET});
@@ -2127,12 +2265,12 @@ void HDF5_IO::_add_extra_pvs(hid_t file_id, std::string group_name)
         hsize_t count_2d[2] = {1,1};
 
         hid_t memoryspace_id = H5Screate_simple(1, count_1d, nullptr);
-        _global_close_map.push({memoryspace_id, H5O_DATATYPE});
+        _global_close_map.push({memoryspace_id, H5O_DATASPACE});
+        if (extra_pvs < 0 || extra_pvs_as_csv < 0 || memoryspace_id < 0) return;
 
-        for(hsize_t i=0; i<dims_in[0]; i++)
+        for(hsize_t i=0; i<name_count; i++)
         {
-			for (int z = 0; z < 256; z++)
-				tmp_char[z] = 0;
+            std::fill(std::begin(tmp_char), std::end(tmp_char), '\0');
             std::string as_csv = "";
             offset_1d[0] = i;
             offset_2d[1] = i;
@@ -2140,8 +2278,9 @@ void HDF5_IO::_add_extra_pvs(hid_t file_id, std::string group_name)
             offset_2d[0] = 0;
             H5Sselect_hyperslab(name_space, H5S_SELECT_SET, offset_1d, nullptr, count_1d, nullptr);
             H5Sselect_hyperslab(file_space, H5S_SELECT_SET, offset_2d, nullptr, count_2d, nullptr);
-            H5Dread(extra_names, name_type, memoryspace_id, name_space, H5P_DEFAULT, (void*)tmp_char);
-            H5Dwrite(extra_pvs, name_type, memoryspace_id, file_space, H5P_DEFAULT, (void*)tmp_char);
+            if (H5Dread(extra_names, memory_type, memoryspace_id, name_space, H5P_DEFAULT, (void*)tmp_char) < 0) continue;
+            tmp_char[sizeof(tmp_char) - 1] = '\0';
+            H5Dwrite(extra_pvs, memory_type, memoryspace_id, file_space, H5P_DEFAULT, (void*)tmp_char);
             std::string val(tmp_char);
             val = val.substr(0,val.find("\x20"));
             as_csv += val;
@@ -2149,26 +2288,33 @@ void HDF5_IO::_add_extra_pvs(hid_t file_id, std::string group_name)
             //value
             offset_2d[0] = 1;
             H5Sselect_hyperslab(file_space, H5S_SELECT_SET, offset_2d, nullptr, count_2d, nullptr);
-            H5Dread(extra_values, name_type, memoryspace_id, name_space, H5P_DEFAULT, (void*)tmp_char);
-            H5Dwrite(extra_pvs, name_type, memoryspace_id, file_space, H5P_DEFAULT, (void*)tmp_char);
+            std::fill(std::begin(tmp_char), std::end(tmp_char), '\0');
+            H5Sselect_hyperslab(value_space, H5S_SELECT_SET, offset_1d, nullptr, count_1d, nullptr);
+            if (H5Dread(extra_values, memory_type, memoryspace_id, value_space, H5P_DEFAULT, (void*)tmp_char) < 0) continue;
+            tmp_char[sizeof(tmp_char) - 1] = '\0';
+            H5Dwrite(extra_pvs, memory_type, memoryspace_id, file_space, H5P_DEFAULT, (void*)tmp_char);
             std::string val2(tmp_char);
             val2 = val2.substr(0,val2.find("\x20"));
             as_csv += val2;
             //description
             offset_2d[0] = 2;
             H5Sselect_hyperslab(file_space, H5S_SELECT_SET, offset_2d, nullptr, count_2d, nullptr);
-            H5Dread(extra_desc, name_type, memoryspace_id, name_space, H5P_DEFAULT, (void*)tmp_char);
-            H5Dwrite(extra_pvs, name_type, memoryspace_id, file_space, H5P_DEFAULT, (void*)tmp_char);
+            std::fill(std::begin(tmp_char), std::end(tmp_char), '\0');
+            H5Sselect_hyperslab(desc_space, H5S_SELECT_SET, offset_1d, nullptr, count_1d, nullptr);
+            H5Dread(extra_desc, memory_type, memoryspace_id, desc_space, H5P_DEFAULT, (void*)tmp_char);
+            H5Dwrite(extra_pvs, memory_type, memoryspace_id, file_space, H5P_DEFAULT, (void*)tmp_char);
             //units
             offset_2d[0] = 3;
             H5Sselect_hyperslab(file_space, H5S_SELECT_SET, offset_2d, nullptr, count_2d, nullptr);
-            H5Dread(extra_units, name_type, memoryspace_id, name_space, H5P_DEFAULT, (void*)tmp_char);
-            H5Dwrite(extra_pvs, name_type, memoryspace_id, file_space, H5P_DEFAULT, (void*)tmp_char);
+            std::fill(std::begin(tmp_char), std::end(tmp_char), '\0');
+            H5Sselect_hyperslab(unit_space, H5S_SELECT_SET, offset_1d, nullptr, count_1d, nullptr);
+            H5Dread(extra_units, memory_type, memoryspace_id, unit_space, H5P_DEFAULT, (void*)tmp_char);
+            H5Dwrite(extra_pvs, memory_type, memoryspace_id, file_space, H5P_DEFAULT, (void*)tmp_char);
 
+            std::fill(std::begin(tmp_char), std::end(tmp_char), '\0');
             as_csv.copy(tmp_char, 254);
-            H5Dwrite(extra_pvs_as_csv, name_type, memoryspace_id, name_space, H5P_DEFAULT, (void*)tmp_char);
+            H5Dwrite(extra_pvs_as_csv, memory_type, memoryspace_id, name_space, H5P_DEFAULT, (void*)tmp_char);
         }
-        delete [] dims_in;
     }
 }
 
@@ -2177,14 +2323,13 @@ void HDF5_IO::_add_extra_pvs(hid_t file_id, std::string group_name)
 void HDF5_IO::add_v9_layout(std::string dataset_file)
 {
     std::lock_guard<std::mutex> lock(_mutex);
-    double* dbuf = nullptr;
-    float* fbuf = nullptr;
+    Global_Close_Scope close_scope(_global_close_map);
     logI  << dataset_file << "\n";
 
-    hid_t filetype = H5Tcopy(H5T_FORTRAN_S1);
+    H5Type filetype(H5Tcopy(H5T_FORTRAN_S1));
     H5Tset_size(filetype, 256);
-    hid_t memtype = H5Tcopy(H5T_C_S1);
-    H5Tset_size(memtype, 255);
+    H5Type memtype(H5Tcopy(H5T_C_S1));
+    H5Tset_size(memtype, 256);
     char tmp_char1[256] = { 0 };
 	hsize_t offset2d[2] = { 0,0 };
 	hsize_t count2d[2] = { 1,1 };
@@ -2442,7 +2587,8 @@ void HDF5_IO::add_v9_layout(std::string dataset_file)
         _global_close_map.push({max_space, H5O_DATASPACE });
         max_type = H5Dget_type(max_id);
         _global_close_map.push({max_type, H5O_DATATYPE });
-        H5Sget_simple_extent_dims(max_space, &count2d[0], nullptr);
+        if (H5Sget_simple_extent_ndims(max_space) != 1 || H5Sget_simple_extent_dims(max_space, &count2d[0], nullptr) < 0)
+            max_space = -1;
     }
     else if (nnls_id > -1)
     {
@@ -2450,7 +2596,8 @@ void HDF5_IO::add_v9_layout(std::string dataset_file)
         _global_close_map.push({max_space, H5O_DATASPACE });
         max_type = H5Dget_type(nnls_id);
         _global_close_map.push({max_type, H5O_DATATYPE });
-        H5Sget_simple_extent_dims(max_space, &count2d[0], nullptr);
+        if (H5Sget_simple_extent_ndims(max_space) != 1 || H5Sget_simple_extent_dims(max_space, &count2d[0], nullptr) < 0)
+            max_space = -1;
     }
 
     if(max_space > -1)
@@ -2459,6 +2606,7 @@ void HDF5_IO::add_v9_layout(std::string dataset_file)
 		count2d[1] = count2d[0];
 		count2d[0] = 5;
 		v9_space = H5Screate_simple(2, &count2d[0], &count2d[0]);
+		if (v9_space > -1) _global_close_map.push({v9_space, H5O_DATASPACE});
 
 		v9_max_id = H5Dopen(file_id, v9_max_name.c_str(), H5P_DEFAULT);
 		if (v9_max_id < 0)
@@ -2471,72 +2619,55 @@ void HDF5_IO::add_v9_layout(std::string dataset_file)
 		}
 		if (v9_max_id > -1)
 		{
-            void* buf = nullptr;
-            if (H5Tequal(max_type, H5T_NATIVE_DOUBLE) || H5Tequal(max_type, H5T_INTEL_F64))
-            {
-                dbuf = new double[count2d[1]];
-                buf = dbuf;
-            }
-            else
-            {
-                fbuf = new float[count2d[1]];
-                buf = fbuf;
-            }
+			std::vector<double> buffer(count2d[1], 0.0);
+			H5Space spectrum_memory(H5Screate_simple(1, &count2d[1], nullptr));
+			if (!spectrum_memory.valid()) return;
 			count2d[0] = 1;
 			
             if (max_id > -1)
             {
-                if (H5Dread(max_id, max_type, max_space, max_space, H5P_DEFAULT, (void*)buf) > -1)
+                if (H5Dread(max_id, H5T_NATIVE_DOUBLE, spectrum_memory, max_space, H5P_DEFAULT, buffer.data()) > -1)
                 {
                     offset2d[0] = 0;
                     H5Sselect_hyperslab(v9_space, H5S_SELECT_SET, offset2d, nullptr, count2d, nullptr);
-                    H5Dwrite(v9_max_id, max_type, max_space, v9_space, H5P_DEFAULT, (void*)buf);
+                    H5Dwrite(v9_max_id, H5T_NATIVE_DOUBLE, spectrum_memory, v9_space, H5P_DEFAULT, buffer.data());
                 }
             }
 			if (max_10_id > -1)
 			{
-				if (H5Dread(max_10_id, max_type, max_space, max_space, H5P_DEFAULT, (void*)buf) > -1)
+				if (H5Dread(max_10_id, H5T_NATIVE_DOUBLE, spectrum_memory, max_space, H5P_DEFAULT, buffer.data()) > -1)
 				{
 					offset2d[0] = 1;
 					H5Sselect_hyperslab(v9_space, H5S_SELECT_SET, offset2d, nullptr, count2d, nullptr);
-					H5Dwrite(v9_max_id, max_type, max_space, v9_space, H5P_DEFAULT, (void*)buf);
+					H5Dwrite(v9_max_id, H5T_NATIVE_DOUBLE, spectrum_memory, v9_space, H5P_DEFAULT, buffer.data());
 				}
 			}
 			if (fit_int_id > -1)
 			{
-				if (H5Dread(fit_int_id, max_type, max_space, max_space, H5P_DEFAULT, (void*)buf) > -1)
+				if (H5Dread(fit_int_id, H5T_NATIVE_DOUBLE, spectrum_memory, max_space, H5P_DEFAULT, buffer.data()) > -1)
 				{
 					offset2d[0] = 2;
 					H5Sselect_hyperslab(v9_space, H5S_SELECT_SET, offset2d, nullptr, count2d, nullptr);
-					H5Dwrite(v9_max_id, max_type, max_space, v9_space, H5P_DEFAULT, (void*)buf);
+					H5Dwrite(v9_max_id, H5T_NATIVE_DOUBLE, spectrum_memory, v9_space, H5P_DEFAULT, buffer.data());
 				}
 			}
             if (nnls_id > -1)
             {
-                if (H5Dread(nnls_id, max_type, max_space, max_space, H5P_DEFAULT, (void*)buf) > -1)
+                if (H5Dread(nnls_id, H5T_NATIVE_DOUBLE, spectrum_memory, max_space, H5P_DEFAULT, buffer.data()) > -1)
                 {
                     offset2d[0] = 3;
                     H5Sselect_hyperslab(v9_space, H5S_SELECT_SET, offset2d, nullptr, count2d, nullptr);
-                    H5Dwrite(v9_max_id, max_type, max_space, v9_space, H5P_DEFAULT, (void*)buf);
+                    H5Dwrite(v9_max_id, H5T_NATIVE_DOUBLE, spectrum_memory, v9_space, H5P_DEFAULT, buffer.data());
                 }
             }
             if (back_id > -1)
             {
-                if (H5Dread(back_id, max_type, max_space, max_space, H5P_DEFAULT, (void*)buf) > -1)
+                if (H5Dread(back_id, H5T_NATIVE_DOUBLE, spectrum_memory, max_space, H5P_DEFAULT, buffer.data()) > -1)
                 {
                     offset2d[0] = 4;
                     H5Sselect_hyperslab(v9_space, H5S_SELECT_SET, offset2d, nullptr, count2d, nullptr);
-                    H5Dwrite(v9_max_id, max_type, max_space, v9_space, H5P_DEFAULT, (void*)buf);
+                    H5Dwrite(v9_max_id, H5T_NATIVE_DOUBLE, spectrum_memory, v9_space, H5P_DEFAULT, buffer.data());
                 }
-            }
-
-            if (dbuf != nullptr)
-            {
-                delete[] dbuf;
-            }
-            if(fbuf != nullptr)
-            { 
-                delete [] fbuf;
             }
 		}
 	}
@@ -2570,8 +2701,14 @@ void HDF5_IO::add_v9_layout(std::string dataset_file)
         if(chan_names > -1)
         {
             hsize_t chan_size = 1;
-            H5Sget_simple_extent_dims(chan_space, &chan_size, nullptr);
-            num_chan = chan_size; //num channel names
+            if (H5Sget_simple_extent_ndims(chan_space) != 1 ||
+                H5Sget_simple_extent_dims(chan_space, &chan_size, nullptr) < 0 ||
+                chan_size > static_cast<hsize_t>(std::numeric_limits<int>::max()))
+            {
+                logW << "Invalid /MAPS/channel_names dimensions\n";
+                return;
+            }
+            num_chan = static_cast<int>(chan_size); //num channel names
         }
         //hid_t quant_space = H5Screate_simple(3, &quant_dims[0], &quant_dims[0]);
 
@@ -2608,7 +2745,7 @@ void HDF5_IO::add_v9_layout(std::string dataset_file)
                     offset_dims[0] = i;
                     offset_dims[1] = j;
                     H5Sselect_hyperslab(units_space, H5S_SELECT_SET, offset_dims, nullptr, count_2d, nullptr);
-                    H5Dwrite(ch_unit_id, filetype, mem_space, units_space, H5P_DEFAULT, (void*)&str_val[0]);
+                    H5Dwrite(ch_unit_id, memtype, mem_space, units_space, H5P_DEFAULT, (void*)tmp_char1);
                 }
             }
         }
@@ -2706,16 +2843,16 @@ void HDF5_IO::add_v9_layout(std::string dataset_file)
         H5Lcreate_hard(file_id, "/MAPS/version", H5L_SAME_LOC, "/version", H5P_DEFAULT, H5P_DEFAULT);
     }
 
-    _close_h5_objects(_global_close_map);
 }
 
 //-----------------------------------------------------------------------------
 
 void HDF5_IO::_add_v9_scalers(hid_t file_id)
 {
+    Global_Close_Scope close_scope(_global_close_map);
 
     std::map<std::string, int> scaler_map;
-    hid_t filetype = H5Tcopy(H5T_FORTRAN_S1);
+    H5Type filetype(H5Tcopy(H5T_FORTRAN_S1));
     H5Tset_size(filetype, 256);
 
     hid_t names_id, values_id, units_id;
@@ -2740,10 +2877,20 @@ void HDF5_IO::_add_v9_scalers(hid_t file_id)
     _global_close_map.push({ unit_space , H5O_DATASPACE });
 
 
-    hsize_t name_size = 1;
+    hsize_t name_size = 0;
     hsize_t value_size[3] = { 1,1,1 };
-    H5Sget_simple_extent_dims(name_space, &name_size, nullptr);
-    H5Sget_simple_extent_dims(value_space, &value_size[0], nullptr);
+    if (name_space < 0 || value_space < 0 || unit_space < 0 ||
+        H5Sget_simple_extent_ndims(name_space) != 1 ||
+        H5Sget_simple_extent_ndims(unit_space) != 1 ||
+        H5Sget_simple_extent_ndims(value_space) != 3 ||
+        H5Sget_simple_extent_dims(name_space, &name_size, nullptr) < 0 ||
+        H5Sget_simple_extent_npoints(unit_space) != static_cast<hssize_t>(name_size) ||
+        H5Sget_simple_extent_dims(value_space, &value_size[0], nullptr) < 0 ||
+        value_size[0] != name_size || name_size == 0)
+    {
+        logW << "Invalid scaler dimensions while creating v9 layout\n";
+        return;
+    }
 
     hsize_t offset_1d[1] = { 0 };
     hsize_t count_1d[1] = { 1 };
@@ -2759,7 +2906,8 @@ void HDF5_IO::_add_v9_scalers(hid_t file_id)
     count_3d[2] = value_size[2];
 
 
-    hid_t mem_space_1d = H5Screate_simple(1, &count_1d[0], &count_1d[0]);
+    H5Space mem_space_1d(H5Screate_simple(1, &count_1d[0], &count_1d[0]));
+    if (!mem_space_1d.valid()) return;
 
     for (hsize_t i = 0; i < name_size; i++)
     {
@@ -2769,7 +2917,7 @@ void HDF5_IO::_add_v9_scalers(hid_t file_id)
         if (H5Dread(names_id, filetype, mem_space_1d, name_space, H5P_DEFAULT, (void*)tmp_char) > -1)
         {
             std::string scaler_name_str = std::string(tmp_char, 255);
-            scaler_name_str.erase(std::remove_if(scaler_name_str.begin(), scaler_name_str.end(), ::isspace), scaler_name_str.end());
+            scaler_name_str.erase(std::remove_if(scaler_name_str.begin(), scaler_name_str.end(), [](unsigned char c) { return std::isspace(c); }), scaler_name_str.end());
             size_t c_idx = scaler_name_str.find(':');
 
             if (c_idx == std::string::npos && scaler_name_str.length() > 0)
@@ -2779,6 +2927,11 @@ void HDF5_IO::_add_v9_scalers(hid_t file_id)
         }
     }
 
+    if (scaler_map.empty())
+    {
+        logW << "No compatible scalers available for v9 layout\n";
+        return;
+    }
     count_1d[0] = { scaler_map.size() };
     hid_t new_name_space, new_unit_space;
 
@@ -2855,6 +3008,7 @@ void HDF5_IO::_add_v9_scalers(hid_t file_id)
 
 bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::string fits_link, std::string normalize_scaler)
 {
+    Global_Close_Scope close_scope(_global_close_map);
     char desc[256] = {0};
     std::string exhange_str = "/exchange_" + exchange_idx;
     std::string xaxis_str = exhange_str + "/x_axis" ;
@@ -2984,22 +3138,46 @@ bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::s
             hid_t image_units_dset_id;
             hid_t unit_single_space;
 
-            hid_t chan_type = H5Dget_type(dset_id);
+            H5Type chan_type(H5Dget_type(dset_id));
             //hid_t scalername_type = H5Dget_type(scaler_names_id);
 
-            hid_t chan_space = H5Dget_space(dset_id);
-            hid_t chan_name_space = H5Dget_space(chan_names_id);
-            hid_t scaler_space = H5Dget_space(scaler_dset_id);
+            H5Space chan_space(H5Dget_space(dset_id));
+            H5Space chan_name_space(H5Dget_space(chan_names_id));
+            H5Space scaler_space(H5Dget_space(scaler_dset_id));
+            H5Space scaler_name_space(H5Dget_space(scaler_names_id));
+            H5Space scaler_unit_space(H5Dget_space(scaler_units_id));
 
-            hid_t memtype = H5Tcopy(H5T_C_S1);
-            H5Tset_size(memtype, 255);
+            H5Type memtype(H5Tcopy(H5T_C_S1));
+            H5Tset_size(memtype, 256);
 
-            H5Sget_simple_extent_dims(chan_space, &chan_dims[0], nullptr);
-            H5Sget_simple_extent_dims(scaler_space, &scaler_dims[0], nullptr);
+            if (!chan_type.valid() || !chan_space.valid() || !chan_name_space.valid() ||
+                !scaler_space.valid() || !scaler_name_space.valid() || !scaler_unit_space.valid() ||
+                H5Sget_simple_extent_ndims(chan_space) != 3 ||
+                H5Sget_simple_extent_ndims(scaler_space) != 3 ||
+                H5Sget_simple_extent_ndims(chan_name_space) != 1 ||
+                H5Sget_simple_extent_ndims(scaler_name_space) != 1 ||
+                H5Sget_simple_extent_ndims(scaler_unit_space) != 1 ||
+                H5Sget_simple_extent_dims(chan_space, &chan_dims[0], nullptr) < 0 ||
+                H5Sget_simple_extent_dims(scaler_space, &scaler_dims[0], nullptr) < 0 ||
+                H5Sget_simple_extent_npoints(chan_name_space) != static_cast<hssize_t>(chan_dims[0]) ||
+                H5Sget_simple_extent_npoints(scaler_name_space) != static_cast<hssize_t>(scaler_dims[0]) ||
+                H5Sget_simple_extent_npoints(scaler_unit_space) != static_cast<hssize_t>(scaler_dims[0]) ||
+                scaler_dims[1] != chan_dims[1] || scaler_dims[2] != chan_dims[2] ||
+                chan_dims[1] == 0 || chan_dims[2] == 0 ||
+                chan_dims[1] > std::numeric_limits<size_t>::max() / chan_dims[2])
+            {
+                logE << "Invalid scaler/image dimensions for " << exhange_str << "\n";
+                return false;
+            }
 
             image_dims_single[0] = { 1 };
-            hid_t readwrite_single_space = H5Screate_simple(1, &image_dims_single[0], &image_dims_single[0]);
+            H5Space readwrite_single_space(H5Screate_simple(1, &image_dims_single[0], &image_dims_single[0]));
 
+            if (chan_dims[0] > std::numeric_limits<hsize_t>::max() - scaler_dims[0])
+            {
+                logE << "Image/scaler channel count overflow for " << exhange_str << "\n";
+                return false;
+            }
             image_dims_single[0] = chan_dims[0] + scaler_dims[0];
             image_dims[0] = chan_dims[0] + scaler_dims[0];
             image_dims[1] = chan_dims[1];
@@ -3023,24 +3201,21 @@ bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::s
             }
             
 
-            double *data = new double[chan_dims[1] * chan_dims[2]];
-            double*ds_ic_data = new double[chan_dims[1] * chan_dims[2]];
-            for (int z = 0; z < (chan_dims[1] * chan_dims[2]); z++)
-            {
-                data[z] = 0.;
-                ds_ic_data[z] = 0.;
-            }
+            const size_t plane_size = static_cast<size_t>(chan_dims[1] * chan_dims[2]);
+            std::vector<double> data(plane_size, 0.0);
+            std::vector<double> ds_ic_data(plane_size, 0.0);
             std::string scaler_name_str;
             char char_data[256]={0};
             char char_ug_data[256]="ug/cm2";
             int k =0;
 
-            double quant_value = 1.0;
+            bool normalize_found = false;
 
             std::transform(normalize_scaler.begin(), normalize_scaler.end(), normalize_scaler.begin(), [](unsigned char c) { return std::tolower(c); });
 
             image_dims[0] = 1;
-            hid_t readwrite_space = H5Screate_simple(3, &image_dims[0], &image_dims[0]);
+            H5Space readwrite_space(H5Screate_simple(3, &image_dims[0], &image_dims[0]));
+            if (!readwrite_space.valid() || !readwrite_single_space.valid()) return false;
             image_dims_single[0] = 1;
             // save scalers first
             for(hsize_t i=0; i < scaler_dims[0]; i++)
@@ -3049,12 +3224,13 @@ bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::s
                 offset_single[0] = i;
                 offset_image[0] = k;
                 k++;
-                H5Sselect_hyperslab (image_space, H5S_SELECT_SET, offset, nullptr, image_dims, nullptr);
+                H5Sselect_hyperslab (scaler_space, H5S_SELECT_SET, offset, nullptr, image_dims, nullptr);
+                H5Sselect_hyperslab (image_space, H5S_SELECT_SET, offset_image, nullptr, image_dims, nullptr);
                 //read write values
-                hid_t status = H5Dread(scaler_dset_id, H5T_NATIVE_DOUBLE, readwrite_space, image_space, H5P_DEFAULT, (void*)&data[0]);
+                hid_t status = H5Dread(scaler_dset_id, H5T_NATIVE_DOUBLE, readwrite_space, scaler_space, H5P_DEFAULT, data.data());
                 if(status > -1)
                 {
-                    status = H5Dwrite(image_dset_id, H5T_NATIVE_DOUBLE, readwrite_space, image_space, H5P_DEFAULT, (void*)&data[0]);
+                    status = H5Dwrite(image_dset_id, H5T_NATIVE_DOUBLE, readwrite_space, image_space, H5P_DEFAULT, data.data());
                     if (status == -1)
                     {
                         logW << "Issue saving scaler index " << offset[0] << "\n";
@@ -3062,8 +3238,10 @@ bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::s
                 }
 
                 //read write names
-                H5Sselect_hyperslab (image_single_space, H5S_SELECT_SET, offset_single, nullptr, image_dims_single, nullptr);
-                status = H5Dread(scaler_names_id, memtype, readwrite_single_space, image_single_space, H5P_DEFAULT, (void*)&char_data[0]);
+                H5Sselect_hyperslab (scaler_name_space, H5S_SELECT_SET, offset_single, nullptr, image_dims_single, nullptr);
+                H5Sselect_hyperslab (image_single_space, H5S_SELECT_SET, offset_image, nullptr, image_dims_single, nullptr);
+                std::fill(std::begin(char_data), std::end(char_data), '\0');
+                status = H5Dread(scaler_names_id, memtype, readwrite_single_space, scaler_name_space, H5P_DEFAULT, (void*)&char_data[0]);
                 if(status > -1)
                 {
                     H5Dwrite(image_names_dset_id, memtype, readwrite_single_space, image_single_space, H5P_DEFAULT, (void*)&char_data[0]);
@@ -3072,28 +3250,35 @@ bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::s
 
                 scaler_name_str = std::string(char_data, 256);
                 scaler_name_str.erase(std::find(scaler_name_str.begin(), scaler_name_str.end(), '\0'), scaler_name_str.end());
-                scaler_name_str.erase(std::remove_if(scaler_name_str.begin(), scaler_name_str.end(), ::isspace), scaler_name_str.end());
+                scaler_name_str.erase(std::remove_if(scaler_name_str.begin(), scaler_name_str.end(), [](unsigned char c) { return std::isspace(c); }), scaler_name_str.end());
                 //to lower
                 std::transform(scaler_name_str.begin(), scaler_name_str.end(), scaler_name_str.begin(), [](unsigned char c) { return std::tolower(c); });
                 
                 if(normalize_scaler.compare(scaler_name_str) == 0)
                 {
-                    for(hsize_t z=0; z < (chan_dims[1] * chan_dims[2]); z++)
-                    {
-                        ds_ic_data[z] = data[z];
-                    }
+                    ds_ic_data = data;
+                    normalize_found = true;
                 }
 
                 //read write units
-                status = H5Dread(scaler_units_id, memtype, readwrite_single_space, image_single_space, H5P_DEFAULT, (void*)&char_data[0]);
+                H5Sselect_hyperslab (scaler_unit_space, H5S_SELECT_SET, offset_single, nullptr, image_dims_single, nullptr);
+                std::fill(std::begin(char_data), std::end(char_data), '\0');
+                status = H5Dread(scaler_units_id, memtype, readwrite_single_space, scaler_unit_space, H5P_DEFAULT, (void*)&char_data[0]);
                 if(status > -1)
                 {
                     H5Dwrite(image_units_dset_id, memtype, readwrite_single_space, image_single_space, H5P_DEFAULT, (void*)&char_data[0]);
                 }
             }
 
+            if (!normalize_found)
+            {
+                logE << "Could not find normalization scaler " << normalize_scaler << "\n";
+                return false;
+            }
+
             for(hsize_t i=0; i < chan_dims[0]; i++)
             {
+                double quant_value = 1.0;
                 offset[0] = i;
                 offset_image[0] = k;
                 offset_single[0] = i;
@@ -3113,7 +3298,7 @@ bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::s
                 {
                     std::string chan_name_str = std::string(char_data, 256);
                     chan_name_str.erase(std::find(chan_name_str.begin(), chan_name_str.end(), '\0'), chan_name_str.end());
-                    chan_name_str.erase(std::remove_if(chan_name_str.begin(), chan_name_str.end(), ::isspace), chan_name_str.end());
+                    chan_name_str.erase(std::remove_if(chan_name_str.begin(), chan_name_str.end(), [](unsigned char c) { return std::isspace(c); }), chan_name_str.end());
                     data_struct::Element_Info<double>* element = data_struct::Element_Info_Map<double>::inst()->get_element(chan_name_str);
                     if(element != nullptr)
                     {
@@ -3136,14 +3321,16 @@ bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::s
                 H5Sselect_hyperslab (chan_space, H5S_SELECT_SET, offset, nullptr, image_dims, nullptr);
                 H5Sselect_hyperslab (image_space, H5S_SELECT_SET, offset_image, nullptr, image_dims, nullptr);
                 //read write values
-                status = H5Dread(dset_id, H5T_NATIVE_DOUBLE, readwrite_space, chan_space, H5P_DEFAULT, (void*)&data[0]);
+                status = H5Dread(dset_id, H5T_NATIVE_DOUBLE, readwrite_space, chan_space, H5P_DEFAULT, data.data());
                 if(status > -1)
                 {
-                    for(hsize_t z=0; z < (chan_dims[1] * chan_dims[2]); z++)
+                    for(size_t z=0; z < plane_size; z++)
                     {
-                        data[z] = data[z] / quant_value / ds_ic_data[z];
+                        data[z] = (quant_value != 0.0 && ds_ic_data[z] != 0.0)
+                            ? data[z] / quant_value / ds_ic_data[z]
+                            : 0.0;
                     }
-                    status = H5Dwrite(image_dset_id, H5T_NATIVE_DOUBLE, readwrite_space, image_space, H5P_DEFAULT, (void*)&data[0]);
+                    status = H5Dwrite(image_dset_id, H5T_NATIVE_DOUBLE, readwrite_space, image_space, H5P_DEFAULT, data.data());
                     if (status == -1)
                     {
                         logW << "Issue saving data index " << offset[0] << "\n";
@@ -3157,9 +3344,6 @@ bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::s
                     H5Dwrite(image_units_dset_id, filetype, readwrite_single_space, image_single_space, H5P_DEFAULT, (void*)&char_ug_data[0]);
                 }
             }
-
-            delete [] data;
-            delete [] ds_ic_data;
         }
 
     }
@@ -3211,12 +3395,18 @@ bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::s
                 hid_t chan_space = H5Dget_space(chan_names);
                 _global_close_map.push({chan_space, H5O_DATASPACE});
                 hsize_t chan_size = 1;
-                H5Sget_simple_extent_dims(chan_space, &chan_size, nullptr);
+                if (chan_space < 0 || H5Sget_simple_extent_ndims(chan_space) != 1 ||
+                    H5Sget_simple_extent_dims(chan_space, &chan_size, nullptr) < 0 ||
+                    chan_size > static_cast<hsize_t>(std::numeric_limits<int>::max()))
+                {
+                    logW << "Invalid exchange channel-name dimensions\n";
+                    return false;
+                }
                 quant_dims[2] = chan_size; //num channel names
             
                 hid_t quant_space;
                 _create_memory_space(3, &quant_dims[0], quant_space);
-                _add_v9_quant(file_id, chan_names, chan_space, quant_dims[2], fits_link, exhange_str+"/quant");
+                _add_v9_quant(file_id, chan_names, chan_space, static_cast<int>(quant_dims[2]), fits_link, exhange_str+"/quant");
             }
         }
 
@@ -3259,6 +3449,7 @@ bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::s
 void HDF5_IO::add_exchange_layout(std::string dataset_file)
 {
     std::lock_guard<std::mutex> lock(_mutex);
+    Global_Close_Scope close_scope(_global_close_map);
 
     logI  << dataset_file << "\n";
     hid_t saved_file_id = _cur_file_id;
@@ -3284,8 +3475,6 @@ void HDF5_IO::add_exchange_layout(std::string dataset_file)
     {
         H5Lcreate_hard(file_id, "/MAPS/version", H5L_SAME_LOC, "/version", H5P_DEFAULT, H5P_DEFAULT);
     }
-
-    _close_h5_objects(_global_close_map);
 
     _cur_file_id = file_id;
     end_save_seq();
@@ -3315,7 +3504,11 @@ herr_t h5_ext_file_info(hid_t loc_id, const char *name, [[maybe_unused]] const H
         if(group >= 0)
         {
             std::string str_name = std::string(name);
-            ext_links->insert({str_name, group});
+            auto [itr, inserted] = ext_links->insert({str_name, group});
+            if (!inserted)
+            {
+                H5Gclose(group);
+            }
         }
     }
     return 0;
