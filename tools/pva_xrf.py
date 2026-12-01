@@ -55,8 +55,8 @@ class XRF_Stream_Source():
         self.report_interval = float(cfg["report_interval_sec"])
 
         # Select fitting routine
-        #self.fit_rout = px.fitting.routines.nnls()
-        self.fit_rout = px.fitting.routines.roi()
+        self.fit_rout_nnls = px.fitting.routines.nnls()
+        self.fit_rout_roi = px.fitting.routines.roi()
 
         # Use Gausian Model
         self.model = px.fitting.models.GaussModel()
@@ -115,11 +115,10 @@ class XRF_Stream_Source():
     def _new_block(self, row, col):
         sb = px.StreamBlock(-1, row, col, self.height, self.width,
                             self.dataset_directory, self.dataset_name)
-        # init_fitting_blocks wants the element dict (Mapping[str, Fit_Element_Map]),
-        # not the ParamsOverride. The block keeps a bare pointer to that dict, so it
-        # has to outlive the call: po.elements_to_fit is backed by the ParamsOverride,
-        # which we hold on self.po, so it stays alive as long as the block does.
-        sb.init_fitting_blocks({px.FittingRoutines.ROI: self.fit_rout}, self.po.elements_to_fit)
+        # init_fitting_blocks wants the ParamsOverride itself; the binding takes
+        # &po.elements_to_fit internally and keep_alive-pins the ParamsOverride so
+        # the borrowed element dict outlives the block. We hold it on self.po.
+        sb.init_fitting_blocks({px.FittingRoutines.ROI: self.fit_rout_roi, px.FittingRoutines.NNLS: self.fit_rout_nnls }, self.po)
         # fitting_blocks is a std::unordered_map exposed through pybind11's
         # stl.h, so reading it builds a fresh dict of *copies* every time and
         # mutating that dict does not reach C++. Keep one dict per block and
@@ -155,7 +154,12 @@ class XRF_Stream_Source():
         # Initialize model and fit routine with fit parameters
         self.energy_range = px.get_energy_range(int_spec.size, self.po.fit_params)
         self.model.update_fit_params_values(self.po.fit_params)
-        self.fit_rout.initialize(self.model, self.po.elements_to_fit, self.energy_range)
+        # initialize() gained a 4th parameter, custom_background (ArrayTr<float>* in
+        # C++). We let the ROI routine compute its own background, so pass None.
+        # Passing it explicitly keeps this working whether the built pyxrfmaps
+        # treats the argument as required or as defaulting to None.
+        self.fit_rout_roi.initialize(self.model, self.po.elements_to_fit, self.energy_range, None)
+        self.fit_rout_nnls.initialize(self.model, self.po.elements_to_fit, self.energy_range, None)
         self.fit_rout_ready = True
 
     def config_change_handler(self, msg):
@@ -228,10 +232,12 @@ class XRF_Stream_Source():
         sb, fb = self._get_block(self.row, self.col)
         sb.spectra = spec
         # fit the spectra
-        outcome, counts = self.fit_rout.fit_counts(self.model, spec, self.po.elements_to_fit)
-        if outcome != px.fitting.routines.OPTIMIZER_OUTCOME.CONVERGED:
+        outcome_roi, counts_roi = self.fit_rout_roi.fit_counts(self.model, spec, self.po.elements_to_fit)
+        outcome_nnls, counts_nnls = self.fit_rout_nnls.fit_counts(self.model, spec, self.po.elements_to_fit)
+        if outcome_nnls != px.fitting.routines.OPTIMIZER_OUTCOME.CONVERGED:
             self.n_not_converged += 1
-        fb[px.FittingRoutines.ROI].fit_counts = counts
+        fb[px.FittingRoutines.ROI].fit_counts = counts_roi
+        fb[px.FittingRoutines.NNLS].fit_counts = counts_nnls
         sb.fitting_blocks = fb
         self.sprectra_streamer.stream(sb)
         # stream() serializes and sends inline and keeps no reference to the
@@ -317,13 +323,13 @@ def main():
             print("Please add 'PVA' to config.json or add a 'redis_host' to get config data from")
             exit(1)
 
+    # load ref info
+    px.load_element_info(element_henke_filename, element_csv_filename)
     if param_override == None:
         if "xrf_param_override" in config_dict:
             config_dict["xrf_param_override"]["dataset_dir"] = config_dict["xrf_param_override"]["dataset_dir"] + '/'
             param_override = px.load_override_params(config_dict["xrf_param_override"]["dataset_dir"], config_dict["xrf_param_override"]["detector_num"], True)
 
-    # load ref info
-    px.load_element_info(element_henke_filename, element_csv_filename)
 
     if 'node_name' not in config_dict:
         config_dict['node_name'] = 'node_' + str(random.randint(100,1000))
