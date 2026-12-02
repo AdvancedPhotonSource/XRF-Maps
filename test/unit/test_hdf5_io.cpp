@@ -901,3 +901,63 @@ TEST_F(HDF5_IO_Test, GenerateElementStatistics_WithoutFilesDiscoversAnalyzedData
     EXPECT_NE(contents.str().find("first.mda,0,Fitted,ALL,Fe"), std::string::npos);
     EXPECT_NE(contents.str().find("second.mda,0,Fitted,ALL,Fe"), std::string::npos);
 }
+
+// The averaged file - all detectors combined - is written with no detector
+// number appended and is addressed as (size_t)-1, the same sentinel the rest of
+// XRF-Maps uses. The csv reports it as -1.
+TEST_F(HDF5_IO_Test, GenerateElementStatistics_AveragedDetectorHasNoSuffix)
+{
+    std::filesystem::create_directories(tmp_dir / "img.dat");
+    ASSERT_EQ(0, make_analyzed_statistics_h5((tmp_dir / "img.dat/scan.mda.h5").string()));
+
+    data_struct::Analysis_Job<double> job;
+    job.output_dir = tmp_dir.string() + DIR_END_CHAR;
+    // Given with the ".h5" still on it, which has to reduce to "scan.mda" the
+    // same way a ".h50" does.
+    job.dataset_files = { "scan.mda.h5" };
+    job.detector_num_arr = { static_cast<size_t>(-1) };
+    ASSERT_TRUE(generate_element_statistics(job));
+
+    std::ifstream csv(tmp_dir / "element_statistics.csv");
+    ASSERT_TRUE(csv.is_open());
+    std::stringstream contents;
+    contents << csv.rdbuf();
+    EXPECT_NE(contents.str().find("scan.mda,-1,Fitted,ALL,Fe,,4,20,5,2.2360679774997898,2,8"),
+              std::string::npos);
+}
+
+TEST_F(HDF5_IO_Test, GenerateElementStatistics_AveragedDetectorIsDiscoveredAndKeptApart)
+{
+    std::filesystem::create_directories(tmp_dir / "img.dat");
+    ASSERT_EQ(0, make_analyzed_statistics_h5((tmp_dir / "img.dat/scan.mda.h5").string()));
+    ASSERT_EQ(0, make_analyzed_statistics_h5((tmp_dir / "img.dat/scan.mda.h50").string()));
+
+    // No --files, so the dataset names come from the directory scan. Only the
+    // averaged file was asked for, so detector 0 must not turn up.
+    data_struct::Analysis_Job<double> job;
+    job.output_dir = tmp_dir.string() + DIR_END_CHAR;
+    job.detector_num_arr = { static_cast<size_t>(-1) };
+    ASSERT_TRUE(generate_element_statistics(job));
+
+    std::ifstream csv(tmp_dir / "element_statistics.csv");
+    ASSERT_TRUE(csv.is_open());
+    std::stringstream contents;
+    contents << csv.rdbuf();
+    const std::string text = contents.str();
+    EXPECT_NE(text.find("scan.mda,-1,Fitted,ALL,Fe"), std::string::npos);
+    EXPECT_EQ(text.find("scan.mda,0,Fitted,ALL,Fe"), std::string::npos);
+}
+
+// The reverse: asking for detector 0 must not pick up the averaged file, whose
+// name carries no number to match on.
+TEST_F(HDF5_IO_Test, GenerateElementStatistics_NumberedDetectorIgnoresAveragedFile)
+{
+    std::filesystem::create_directories(tmp_dir / "img.dat");
+    ASSERT_EQ(0, make_analyzed_statistics_h5((tmp_dir / "img.dat/scan.mda.h5").string()));
+
+    data_struct::Analysis_Job<double> job;
+    job.output_dir = tmp_dir.string() + DIR_END_CHAR;
+    job.detector_num_arr = { 0 };
+    EXPECT_FALSE(generate_element_statistics(job));
+    EXPECT_FALSE(std::filesystem::exists(tmp_dir / "element_statistics.csv"));
+}

@@ -506,6 +506,27 @@ RoiMap load_dataset_rois(const std::filesystem::path& roi_directory,
     return combined;
 }
 
+// The averaged file - every detector combined into one map, written with no
+// detector number appended - is addressed as (size_t)-1 throughout XRF-Maps;
+// see process_whole.cpp and process_whole.h, which build its filename the same
+// way. Statistics have to understand the same sentinel or the averaged maps
+// cannot be exported at all.
+constexpr size_t AVERAGED_DETECTOR = static_cast<size_t>(-1);
+
+// "" for the averaged file, the number itself otherwise.
+std::string detector_suffix(size_t detector)
+{
+    return detector == AVERAGED_DETECTOR ? std::string() : std::to_string(detector);
+}
+
+// Written to the csv's detector column. Signed so the averaged file comes out
+// as -1 - the value the user asks for - rather than SIZE_MAX, and so the column
+// stays numeric for anything parsing it.
+long long detector_column(size_t detector)
+{
+    return detector == AVERAGED_DETECTOR ? -1LL : static_cast<long long>(detector);
+}
+
 std::string csv_escape(const std::string& value)
 {
     if (value.find_first_of(",\"\r\n") == std::string::npos) return value;
@@ -522,7 +543,7 @@ std::string csv_escape(const std::string& value)
 void write_row(std::ofstream& output, const Csv_Row& row)
 {
     const Running_Statistics& stats = row.statistics;
-    output << csv_escape(row.dataset) << ',' << row.detector << ','
+    output << csv_escape(row.dataset) << ',' << detector_column(row.detector) << ','
            << csv_escape(row.analysis) << ',' << csv_escape(row.roi) << ','
            << csv_escape(row.element) << ',' << csv_escape(row.normalizer) << ','
            << stats.count << ',' << stats.sum << ',' << stats.mean << ','
@@ -623,7 +644,9 @@ std::string normalized_dataset_name(std::string dataset)
     }
     std::string normalized = relative.string();
     const size_t h5_position = normalized.rfind(".h5");
-    if (h5_position != std::string::npos && h5_position + 3 < normalized.size() &&
+    // An empty range satisfies all_of, so a name ending in a bare ".h5" - the
+    // averaged file - reduces to the dataset name just like ".h5<digits>" does.
+    if (h5_position != std::string::npos &&
         std::all_of(normalized.begin() + static_cast<std::ptrdiff_t>(h5_position + 3), normalized.end(),
                     [](unsigned char value) { return std::isdigit(value) != 0; }))
     {
@@ -678,19 +701,25 @@ bool generate_element_statistics(const data_struct::Analysis_Job<double>& analys
             const std::filesystem::path relative_path = iterator->path().lexically_relative(image_directory);
             const std::string relative_name = relative_path.string();
             const size_t marker = relative_name.rfind(".h5");
-            if (marker == std::string::npos || marker + 3 >= relative_name.size()) continue;
+            // marker == 0 would leave no dataset name at all.
+            if (marker == std::string::npos || marker == 0) continue;
             const std::string detector_text = relative_name.substr(marker + 3);
-            if (!std::all_of(detector_text.begin(), detector_text.end(), [](unsigned char value) {
-                    return std::isdigit(value) != 0;
-                })) continue;
-            size_t detector = 0;
-            try
+            // Nothing after ".h5" is the averaged file, which only counts when
+            // the averaged detector was actually asked for.
+            size_t detector = AVERAGED_DETECTOR;
+            if (false == detector_text.empty())
             {
-                detector = static_cast<size_t>(std::stoul(detector_text));
-            }
-            catch (const std::exception&)
-            {
-                continue;
+                if (!std::all_of(detector_text.begin(), detector_text.end(), [](unsigned char value) {
+                        return std::isdigit(value) != 0;
+                    })) continue;
+                try
+                {
+                    detector = static_cast<size_t>(std::stoul(detector_text));
+                }
+                catch (const std::exception&)
+                {
+                    continue;
+                }
             }
             if (selected_detectors.contains(detector)) datasets.insert(relative_name.substr(0, marker));
         }
@@ -712,7 +741,7 @@ bool generate_element_statistics(const data_struct::Analysis_Job<double>& analys
         for (size_t detector : analysis_job.detector_num_arr)
         {
             const std::filesystem::path analyzed_path =
-                image_directory / (dataset + ".h5" + std::to_string(detector));
+                image_directory / (dataset + ".h5" + detector_suffix(detector));
             if (!std::filesystem::is_regular_file(analyzed_path, error) || error)
             {
                 error.clear();
