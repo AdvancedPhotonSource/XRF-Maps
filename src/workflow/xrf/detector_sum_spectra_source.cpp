@@ -96,7 +96,8 @@ Detector_Sum_Spectra_Source<T_real>::Detector_Sum_Spectra_Source(data_struct::An
 template<typename T_real>
 Detector_Sum_Spectra_Source<T_real>::~Detector_Sum_Spectra_Source()
 {
-
+	delete _spectra;
+	_spectra = nullptr;
 }
 
 // ----------------------------------------------------------------------------
@@ -104,6 +105,19 @@ Detector_Sum_Spectra_Source<T_real>::~Detector_Sum_Spectra_Source()
 template<typename T_real>
 void Detector_Sum_Spectra_Source<T_real>::cb_load_spectra_data(size_t row, size_t col, size_t height, size_t width, size_t detector_num, data_struct::Spectra<T_real>* spectra, void* user_data)
 {
+	(void)user_data;
+	if (spectra == nullptr)
+	{
+		logE << "File loader returned a null spectrum for row " << row
+			 << ", column " << col << ", detector " << detector_num << "\n";
+		return;
+	}
+	if (_detector_num_arr.empty())
+	{
+		logE << "Cannot sum spectra because no detectors are configured\n";
+		delete spectra;
+		return;
+	}
 
     if(_spectra->size() < spectra->size())
     {
@@ -141,10 +155,10 @@ void Detector_Sum_Spectra_Source<T_real>::cb_load_spectra_data(size_t row, size_
         stream_block->spectra = _spectra;
         stream_block->dataset_directory = this->_current_dataset_directory;
         stream_block->dataset_name = this->_current_dataset_name;
-        
-        this->_output_callback_func(stream_block);
 
         _spectra = new data_struct::Spectra<T_real>(spectra->size(), 0.0, 0.0, 0.0, 0.0);
+
+        this->_output_callback_func(stream_block);
     }
 
     delete spectra;

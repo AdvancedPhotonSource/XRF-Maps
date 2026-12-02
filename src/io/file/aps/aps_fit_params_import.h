@@ -254,7 +254,7 @@ DLL_EXPORT bool load_parameters_override(std::string path, Params_Override<T_rea
 
     if (paramFileStream.is_open())
     {
-        paramFileStream.exceptions(std::ifstream::failbit | std::ifstream::badbit);
+        paramFileStream.exceptions(std::ifstream::badbit);
         //paramFileStream.exceptions(std::ifstream::failbit);
         //std::string line;
         std::string tag;
@@ -978,6 +978,14 @@ DLL_EXPORT bool save_parameters_override(std::string path, Params_Override<T_rea
         logE << "No parameters to save in " << path << "\n";
         return false;
     }
+    for (const auto& itr : params_override->elements_to_fit)
+    {
+        if (itr.second == nullptr)
+        {
+            logE << "Null fit element " << itr.first << " cannot be saved to " << path << "\n";
+            return false;
+        }
+    }
 
     std::ofstream out_stream(path);
 
@@ -999,6 +1007,11 @@ DLL_EXPORT bool save_parameters_override(std::string path, Params_Override<T_rea
         out_stream << "ELEMENTS_TO_FIT: ";
         for (const auto& itr : params_override->elements_to_fit)
         {
+            if (itr.second == nullptr)
+            {
+                logW << "Skipping null fit element " << itr.first << " while saving " << path << "\n";
+                continue;
+            }
             // if not pileup
             if (itr.second->pileup_element() == nullptr && itr.second->has_element_info())
             {
@@ -1311,6 +1324,11 @@ DLL_EXPORT bool save_parameters_override(std::string path, Params_Override<T_rea
         out_stream << "THETA_PV: " << params_override->theta_pv << "\n";
         out_stream << "    the lines (if any) below will override the detector names built in to maps. please modify only if you are sure you understand the effect\n";
         out_stream.close();
+        if (out_stream.fail())
+        {
+            logE << "Failed while writing " << path << "\n";
+            return false;
+        }
         return true;
     }
     logE << "Failed to open file " << path << "\n";
@@ -1339,6 +1357,11 @@ DLL_EXPORT bool save_fit_parameters_override(const std::string& path, const Fit_
             out_stream << itr.first << "," << itr.second.value << "\n";
         }
         out_stream.close();
+        if (out_stream.fail())
+        {
+            logE << "Failed while writing " << path << "\n";
+            return false;
+        }
         return true;
     }
 
@@ -1367,7 +1390,7 @@ DLL_EXPORT bool create_detector_fit_params_from_avg(std::string path, Fit_Parame
 
         std::unordered_map<std::string, std::string> FILE_TAGS_TRANSLATION = init_tags<T_real>();
 
-        in_stream.exceptions(std::ifstream::failbit);
+        in_stream.exceptions(std::ifstream::badbit);
         //std::string line;
         std::string tag;
         try
@@ -1473,6 +1496,11 @@ DLL_EXPORT bool create_detector_fit_params_from_avg(std::string path, Fit_Parame
 
         in_stream.close();
         out_stream.close();
+        if (out_stream.fail())
+        {
+            logE << "Failed while writing " << save_path << "\n";
+            return false;
+        }
         return true;
 
     }

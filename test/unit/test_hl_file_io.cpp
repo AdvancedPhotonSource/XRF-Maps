@@ -13,6 +13,8 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -124,52 +126,46 @@ TEST(CbLoadSpectraDataHelper, MultipleAccumulationCalls_SumsCorrectly)
 
 TEST(GenerateFitRoutine, ROI_ReturnsROIFitRoutine)
 {
-    auto* r = io::file::generate_fit_routine<double>(Fitting_Routines::ROI, nullptr);
+    auto r = io::file::generate_fit_routine<double>(Fitting_Routines::ROI, nullptr);
     ASSERT_NE(r, nullptr);
-    EXPECT_NE(dynamic_cast<ROI_Fit_Routine<double>*>(r), nullptr);
-    delete r;
+    EXPECT_NE(dynamic_cast<ROI_Fit_Routine<double>*>(r.get()), nullptr);
 }
 
 TEST(GenerateFitRoutine, SVD_ReturnsSVDFitRoutine)
 {
-    auto* r = io::file::generate_fit_routine<double>(Fitting_Routines::SVD, nullptr);
+    auto r = io::file::generate_fit_routine<double>(Fitting_Routines::SVD, nullptr);
     ASSERT_NE(r, nullptr);
-    EXPECT_NE(dynamic_cast<SVD_Fit_Routine<double>*>(r), nullptr);
-    delete r;
+    EXPECT_NE(dynamic_cast<SVD_Fit_Routine<double>*>(r.get()), nullptr);
 }
 
 TEST(GenerateFitRoutine, NNLS_ReturnsNNLSFitRoutine)
 {
-    auto* r = io::file::generate_fit_routine<double>(Fitting_Routines::NNLS, nullptr);
+    auto r = io::file::generate_fit_routine<double>(Fitting_Routines::NNLS, nullptr);
     ASSERT_NE(r, nullptr);
-    EXPECT_NE(dynamic_cast<NNLS_Fit_Routine<double>*>(r), nullptr);
-    delete r;
+    EXPECT_NE(dynamic_cast<NNLS_Fit_Routine<double>*>(r.get()), nullptr);
 }
 
 TEST(GenerateFitRoutine, GaussTails_ReturnsParamOptimizedNotMatrix)
 {
-    auto* r = io::file::generate_fit_routine<double>(Fitting_Routines::GAUSS_TAILS, nullptr);
+    auto r = io::file::generate_fit_routine<double>(Fitting_Routines::GAUSS_TAILS, nullptr);
     ASSERT_NE(r, nullptr);
     // Must be Param_Optimized, but NOT the Matrix subclass
-    EXPECT_NE(dynamic_cast<Param_Optimized_Fit_Routine<double>*>(r), nullptr);
-    EXPECT_EQ(dynamic_cast<Matrix_Optimized_Fit_Routine<double>*>(r), nullptr);
-    delete r;
+    EXPECT_NE(dynamic_cast<Param_Optimized_Fit_Routine<double>*>(r.get()), nullptr);
+    EXPECT_EQ(dynamic_cast<Matrix_Optimized_Fit_Routine<double>*>(r.get()), nullptr);
 }
 
 TEST(GenerateFitRoutine, GaussMatrix_ReturnsMatrixOptimizedFitRoutine)
 {
-    auto* r = io::file::generate_fit_routine<double>(Fitting_Routines::GAUSS_MATRIX, nullptr);
+    auto r = io::file::generate_fit_routine<double>(Fitting_Routines::GAUSS_MATRIX, nullptr);
     ASSERT_NE(r, nullptr);
-    EXPECT_NE(dynamic_cast<Matrix_Optimized_Fit_Routine<double>*>(r), nullptr);
-    delete r;
+    EXPECT_NE(dynamic_cast<Matrix_Optimized_Fit_Routine<double>*>(r.get()), nullptr);
 }
 
 TEST(GenerateFitRoutine, FloatInstantiation_ROI_ReturnsNonNull)
 {
-    auto* r = io::file::generate_fit_routine<float>(Fitting_Routines::ROI, nullptr);
+    auto r = io::file::generate_fit_routine<float>(Fitting_Routines::ROI, nullptr);
     ASSERT_NE(r, nullptr);
-    EXPECT_NE(dynamic_cast<ROI_Fit_Routine<float>*>(r), nullptr);
-    delete r;
+    EXPECT_NE(dynamic_cast<ROI_Fit_Routine<float>*>(r.get()), nullptr);
 }
 
 // ============================================================
@@ -222,6 +218,38 @@ static std::string make_minimal_mca(const std::string& dir,
     f << "DATA: \n";
     for (int i = 0; i < channels; ++i)
         f << static_cast<float>(i + 1) << "\n";
+    return path;
+}
+
+static void write_xdr_u32(std::ofstream& stream, uint32_t value)
+{
+    stream.put(static_cast<char>((value >> 24) & 0xff));
+    stream.put(static_cast<char>((value >> 16) & 0xff));
+    stream.put(static_cast<char>((value >> 8) & 0xff));
+    stream.put(static_cast<char>(value & 0xff));
+}
+
+static void write_xdr_float(std::ofstream& stream, float value)
+{
+    write_xdr_u32(stream, std::bit_cast<uint32_t>(value));
+}
+
+static std::string make_minimal_henke_xdr(const std::string& dir)
+{
+    const std::string path = (fs::path(dir) / "minimal_henke.xdr").string();
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+
+    write_xdr_u32(stream, 1); // elements
+    write_xdr_u32(stream, 1); // regular energies
+    write_xdr_float(stream, 10.0f);
+    write_xdr_float(stream, 1.0f); // H f1
+    write_xdr_float(stream, 2.0f); // H f2
+    write_xdr_u32(stream, 1);      // padded extra-energy array length
+    write_xdr_u32(stream, 0);      // populated extra points for H (valid)
+    write_xdr_float(stream, 0.0f);
+    write_xdr_float(stream, 0.0f);
+    write_xdr_float(stream, 0.0f);
+    stream.close();
     return path;
 }
 
@@ -292,4 +320,66 @@ TEST_F(HlFileIoMcaTest, LoadAndIntegrate_SetsElapsedTimes)
 
     EXPECT_FLOAT_EQ(static_cast<float>(integrated.elapsed_realtime()), 1.5f);
     EXPECT_FLOAT_EQ(static_cast<float>(integrated.elapsed_livetime()), 1.2f);
+}
+
+TEST_F(HlFileIoMcaTest, LoadHenkeAcceptsZeroPopulatedExtraPoints)
+{
+    const std::string path = make_minimal_henke_xdr(s_tmp_dir);
+    io::file::MDA_IO<double> mda_io;
+
+    ASSERT_TRUE(mda_io.load_henke_from_xdr(path));
+    auto* hydrogen = Element_Info_Map<double>::inst()->get_element(1);
+    ASSERT_NE(hydrogen, nullptr);
+    ASSERT_EQ(hydrogen->f1_atomic_scattering_real.size(), 1);
+    EXPECT_FLOAT_EQ(hydrogen->f1_atomic_scattering_real[0], 1.0f);
+    EXPECT_FLOAT_EQ(hydrogen->f2_atomic_scattering_imaginary[0], 2.0f);
+}
+
+// ============================================================
+// Params_Override branching records — malformed file input
+// ============================================================
+
+TEST(ParamsOverrideBranching, MalformedRecordsAreIgnoredWithoutPartialState)
+{
+    Params_Override<double> params;
+    params.branching_ratio_K = {
+        "BRANCHING_RATIO_ADJUSTMENT_K: Fe, 1., 2.",
+        "BRANCHING_RATIO_ADJUSTMENT_K: Cu, 1., not-a-number, 3., 4.",
+        "BRANCHING_RATIO_ADJUSTMENT_K: Zn, 1., 2., 3., 4., 5.",
+        "missing delimiters"
+    };
+
+    EXPECT_NO_THROW(params.parse_and_gen_branching_ratios());
+    EXPECT_TRUE(params.branching_ratios.empty());
+}
+
+TEST(ParamsOverrideBranching, ValidRecordsAreAppliedAtomically)
+{
+    Params_Override<double> params;
+    params.branching_ratio_K = {
+        "BRANCHING_RATIO_ADJUSTMENT_K: Fe, 1., 2., 3., 4."
+    };
+    params.branching_family_L = {
+        "BRANCHING_FAMILY_ADJUSTMENT_L: Pt_L, 0.5, 0.75, 1.25"
+    };
+
+    params.parse_and_gen_branching_ratios();
+
+    ASSERT_EQ(params.branching_ratios.at("Fe").size(), 4u);
+    EXPECT_DOUBLE_EQ(params.branching_ratios.at("Fe").at(2), 3.0);
+    ASSERT_EQ(params.branching_ratios.at("Pt_L").size(), 12u);
+    EXPECT_DOUBLE_EQ(params.branching_ratios.at("Pt_L").at(4), 0.5);
+    EXPECT_DOUBLE_EQ(params.branching_ratios.at("Pt_L").at(2), 0.75);
+    EXPECT_DOUBLE_EQ(params.branching_ratios.at("Pt_L").at(0), 1.25);
+}
+
+TEST(ParamsOverrideBranching, NonFiniteValuesAreRejected)
+{
+    Params_Override<double> params;
+    params.branching_ratio_K = {
+        "BRANCHING_RATIO_ADJUSTMENT_K: Fe, 1., 2., nan, 4."
+    };
+
+    EXPECT_NO_THROW(params.parse_and_gen_branching_ratios());
+    EXPECT_TRUE(params.branching_ratios.empty());
 }

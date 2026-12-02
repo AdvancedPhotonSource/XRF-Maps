@@ -51,6 +51,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #define EDF_IO_H
 
 #include <fstream>
+#include <cstring>
+#include <limits>
 
 #include "data_struct/spectra_line.h"
 #include "data_struct/element_info.h"
@@ -70,18 +72,33 @@ namespace edf
     template<typename T_real>
     bool check_header_and_load(std::string filename, char** buffer, int& length, int& idx, std::map<std::string, std::string> &header_map)
     {
+        if (buffer == nullptr)
+        {
+            logE << "Null output buffer passed while loading " << filename << "\n";
+            return false;
+        }
+
+        *buffer = nullptr;
+        length = 0;
+        idx = 0;
         char *buf = nullptr;
         std::ifstream file_stream(filename, std::ios_base::binary);
         try
         {
-            file_stream.seekg(0, std::ios_base::end);
-            length = file_stream.tellg();
-
-            if (length < 256)
+            if (!file_stream.is_open())
             {
-                logW << filename<<": File length smaller than 256\n";
+                logW << "Could not open " << filename << "\n";
                 return false;
             }
+            file_stream.seekg(0, std::ios_base::end);
+            const std::streamoff file_length = file_stream.tellg();
+
+            if (file_length < 256 || file_length > std::numeric_limits<int>::max())
+            {
+                logW << filename << ": Invalid EDF file length " << file_length << "\n";
+                return false;
+            }
+            length = static_cast<int>(file_length);
 
             buf = new char[length];
             // rewind file and start reading data
@@ -89,6 +106,12 @@ namespace edf
             file_stream.seekg(0);
 
             file_stream.read(buf, length);
+            if (file_stream.gcount() != length)
+            {
+                logW << filename << ": Short read while loading EDF file\n";
+                delete[] buf;
+                return false;
+            }
 
             file_stream.close();
             // first byte should be '{'
@@ -97,12 +120,10 @@ namespace edf
                 logW << "File header does not start with '{'\n";
 
                 delete[] buf;
-                buffer = nullptr;
                 return false;
             }
 
             std::string header = "";
-            idx = 0;
             int last_i = 0;
             // find end of header '}'
             for (int i = 1; i < length; i++)
@@ -110,7 +131,15 @@ namespace edf
                 if (buf[i] == '}')
                 {
                     header = std::string(buf, i + 1);
-                    idx = i + 2; // 1 char for '}' and 1 for '\n'
+                    idx = i + 1;
+                    if (idx < length && buf[idx] == '\r')
+                    {
+                        ++idx;
+                    }
+                    if (idx < length && buf[idx] == '\n')
+                    {
+                        ++idx;
+                    }
                     break;
                 }
                 else if (buf[i] == '\n')
@@ -133,13 +162,18 @@ namespace edf
                     last_i = i+1;
                 }
             }
+            if (idx == 0 || idx >= length)
+            {
+                logW << filename << ": EDF header is not terminated or has no payload\n";
+                delete[] buf;
+                return false;
+            }
         }
         catch (std::exception& e)
         {
             if (buf != nullptr)
             {
                 delete[] buf;
-                buffer = nullptr;
             }
 
             if (file_stream.eof() == 0 && (file_stream.bad() || file_stream.fail()))
@@ -161,6 +195,11 @@ namespace edf
     template<typename T_real>
     DLL_EXPORT bool load_spectra_line(std::string filename, data_struct::Spectra_Line<T_real> *spec_line)
     {
+        if (spec_line == nullptr)
+        {
+            logE << "Null spectra line passed while loading " << filename << "\n";
+            return false;
+        }
         char* buffer = nullptr;
         std::map<std::string, std::string> header;
         try
@@ -172,13 +211,27 @@ namespace edf
                 return false;
             }
 
-            int* val = (int*)(buffer + idx);
-            for (int col = 0; col < spec_line->size(); col++)
+            constexpr size_t samples_per_spectrum = 2048;
+            const size_t columns = spec_line->size();
+            if (columns > (std::numeric_limits<size_t>::max() / samples_per_spectrum) ||
+                columns * samples_per_spectrum > static_cast<size_t>(length - idx) / sizeof(int))
             {
-                for (int samp = 0; samp < 2048; samp++)
+                logW << filename << ": EDF payload is too short for " << columns << " spectra\n";
+                delete[] buffer;
+                return false;
+            }
+            for (size_t col = 0; col < columns; col++)
+            {
+                if ((*spec_line)[col].size() < samples_per_spectrum)
                 {
-                    (*spec_line)[col][samp] = static_cast<T_real>(*val);
-                    val++;
+                    (*spec_line)[col].resize(samples_per_spectrum);
+                }
+                for (size_t samp = 0; samp < samples_per_spectrum; samp++)
+                {
+                    int val = 0;
+                    const size_t offset = (col * samples_per_spectrum + samp) * sizeof(val);
+                    std::memcpy(&val, buffer + idx + offset, sizeof(val));
+                    (*spec_line)[col][samp] = static_cast<T_real>(val);
                 }
             }
             if (buffer != nullptr)
@@ -204,6 +257,12 @@ namespace edf
     template<typename T_real>
     DLL_EXPORT bool load_spectra_line_meta(std::string filename, int detector_num, int row, data_struct::Spectra_Line<T_real>* spec_line, std::shared_ptr<data_struct::Scaler_Map<T_real>> &dead_time_map, std::shared_ptr<data_struct::Scaler_Map<T_real>>& output_map)
     {
+        if (spec_line == nullptr || dead_time_map == nullptr || output_map == nullptr || row < 0 ||
+            row >= dead_time_map->values.rows() || row >= output_map->values.rows())
+        {
+            logE << "Invalid output storage passed while loading " << filename << "\n";
+            return false;
+        }
         char* buffer = nullptr;
         std::map<std::string, std::string> header;
         try
@@ -215,29 +274,31 @@ namespace edf
                 return false;
             }
 
-            int num_vals = (length - idx) / sizeof(double);
-            int col = 0;
-            double* val = (double*)(buffer + idx);
-            for (int i = 0; i < num_vals; i+=6)
+            const size_t num_vals = static_cast<size_t>(length - idx) / sizeof(double);
+            size_t col = 0;
+            for (size_t i = 0; i + 5 < num_vals; i += 6)
             {
                 //  chnum output icr ocr livetime deadtime
-                double det = static_cast<double>(*val);
-                val++;
-                double output = static_cast<double>(*val);
-                val++;
-                double icr = static_cast<double>(*val);
-                val++;
-                double ocr = static_cast<double>(*val);
-                val++;
-                double livetime = static_cast<double>(*val);
-                val++;
-                double deadtime = static_cast<double>(*val);
-                val++;
+                double values[6] = {};
+                std::memcpy(values, buffer + idx + i * sizeof(double), sizeof(values));
+                const double det = values[0];
+                const double output = values[1];
+                const double icr = values[2];
+                const double ocr = values[3];
+                double livetime = values[4];
+                const double deadtime = values[5];
 
                 livetime = livetime * .001; // convret to seconds 
 
                 if (detector_num == (int)det)
                 {
+                    if (col >= spec_line->size() || col >= static_cast<size_t>(dead_time_map->values.cols()) ||
+                        col >= static_cast<size_t>(output_map->values.cols()))
+                    {
+                        logW << filename << ": More metadata columns than allocated output storage\n";
+                        delete[] buffer;
+                        return false;
+                    }
                     output_map->values(row, col) = static_cast<T_real>(output);
                     dead_time_map->values(row, col) = static_cast<T_real>(deadtime);
                     (*spec_line)[col].elapsed_livetime(static_cast<T_real>(livetime));
@@ -271,6 +332,11 @@ namespace edf
     template<typename T_real>
     DLL_EXPORT bool load_scaler(std::string filename, std::shared_ptr<data_struct::Scaler_Map<T_real>> &scaler_map)
     {
+        if (scaler_map == nullptr)
+        {
+            logE << "Null scaler map passed while loading " << filename << "\n";
+            return false;
+        }
         char* buffer = nullptr;
         std::map<std::string, std::string> header;
         try
@@ -282,13 +348,28 @@ namespace edf
                 return false;
             }
 
-            float* val = (float*)(buffer + idx);
+            const size_t rows = static_cast<size_t>(scaler_map->values.rows());
+            const size_t cols = static_cast<size_t>(scaler_map->values.cols());
+            if (cols > 0 && rows > std::numeric_limits<size_t>::max() / cols)
+            {
+                delete[] buffer;
+                return false;
+            }
+            const size_t value_count = rows * cols;
+            if (value_count > static_cast<size_t>(length - idx) / sizeof(float))
+            {
+                logW << filename << ": EDF scaler payload is too short\n";
+                delete[] buffer;
+                return false;
+            }
             for (int col = 0; col < scaler_map->values.cols(); col++)
             {
                 for (int row = 0; row < scaler_map->values.rows(); row++)
-                {   
-                    scaler_map->values(row, col) = static_cast<T_real>(*val);
-                    val++;
+                {
+                    float val = 0;
+                    const size_t value_idx = static_cast<size_t>(col) * rows + static_cast<size_t>(row);
+                    std::memcpy(&val, buffer + idx + value_idx * sizeof(val), sizeof(val));
+                    scaler_map->values(row, col) = static_cast<T_real>(val);
                 }
             }
 

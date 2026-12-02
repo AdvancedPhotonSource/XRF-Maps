@@ -374,6 +374,7 @@ set(XRF_IO_HEADERS
 	src/workflow/xrf/spectra_net_streamer.h
   src/core/process_streaming.h
   src/core/process_whole.h
+  src/core/element_statistics.h
 )
 
 set(XRF_IO_SOURCE
@@ -395,6 +396,7 @@ set(XRF_IO_SOURCE
     src/workflow/xrf/spectra_stream_saver.cpp
     src/workflow/xrf/spectra_net_streamer.cpp
     src/core/process_whole.cpp
+    src/core/element_statistics.cpp
     )
 
 IF(BUILD_STATIC)
@@ -445,6 +447,8 @@ ENDIF()
 #--------------- start xrf maps exec -----------------
 add_executable(xrf_maps
     src/core/command_line_parser.h
+    src/core/dataset_file_selection.cpp
+    src/core/dataset_file_selection.h
     src/core/main.cpp
 )
 
@@ -674,12 +678,20 @@ if(BUILD_TESTS)
         set_target_properties(test_hdf5_io PROPERTIES MACOSX_RPATH "$ORIGIN")
     ENDIF()
 
+    if(TARGET hdf5::hdf5-shared)
+        set(XRF_TEST_HDF5_TARGET hdf5::hdf5-shared)
+    elseif(TARGET hdf5::hdf5-static)
+        set(XRF_TEST_HDF5_TARGET hdf5::hdf5-static)
+    else()
+        message(FATAL_ERROR "No HDF5 library target is available for test_hdf5_io")
+    endif()
+
     target_link_libraries(test_hdf5_io
         PRIVATE
             GTest::gtest_main
             libxrf_io
             libxrf_fit
-            hdf5::hdf5-shared
+            ${XRF_TEST_HDF5_TARGET}
             ${CMAKE_THREAD_LIBS_INIT}
     )
 
@@ -761,4 +773,22 @@ if(BUILD_TESTS)
     )
 
     gtest_discover_tests(test_basic_serializer)
+
+    add_executable(test_dataset_file_selection
+        test/unit/test_dataset_file_selection.cpp
+        src/core/dataset_file_selection.cpp
+    )
+
+    set_target_properties(test_dataset_file_selection PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED YES
+        CXX_EXTENSIONS NO
+    )
+
+    foreach(CompilerFlag ${CompilerFlags})
+        set_target_properties(test_dataset_file_selection PROPERTIES ${CompilerFlag} ${PROJECT_SOURCE_DIR}/bin)
+    endforeach()
+
+    target_link_libraries(test_dataset_file_selection PRIVATE GTest::gtest_main)
+    gtest_discover_tests(test_dataset_file_selection)
 endif()

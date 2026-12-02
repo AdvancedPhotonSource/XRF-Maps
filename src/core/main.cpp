@@ -46,8 +46,10 @@ POSSIBILITY OF SUCH DAMAGE.
 /// Initial Author <2016>: Arthur Glowacki
 
 #include "core/command_line_parser.h"
+#include "core/dataset_file_selection.h"
 #include "core/process_streaming.h"
 #include "core/process_whole.h"
+#include "core/element_statistics.h"
 #include <cctype>
 #include <cmath>
 #include <stdexcept>
@@ -121,6 +123,9 @@ void help()
     logit_s<<"--add-v9layout : Generate .h5 file which has v9 layout able to open in IDL MAPS software. \n";
     logit_s<<"--add-exchange : Add exchange group into hdf5 file with normalized data.\n";
     logit_s<< "--export-csv : Export Integrated spec, fitted, background to csv file.\n";
+    logit_s<< "--generate-stats : Generate element_statistics.csv from <dir>/img.dat. Uses --files (all when omitted),\n";
+    logit_s<< "                   --detectors/--detector-range, and matching <dir>/rois. Includes counts/s and ug/cm2\n";
+    logit_s<< "                   statistics normalized by SR_CURRENT, US_IC, and DS_IC.\n";
 	logit_s<< "--update-theta : <theta_pv_string> Update the theta dataset value using theta_pv_string as new pv string ref.\n";
 //    logit_s<< "--update-scalers : If scalers pv's have been changed in maps_fit_parameters_override.txt file, you can run this to just update scaler values without refitting.\n";
 	logit_s << "--update-amps <us_amp>,<ds_amp>: Updates upstream and downstream amps if they changed inbetween scans.\n";
@@ -140,11 +145,19 @@ void help()
     logit_s<<"  roi : element energy region of interest \n";
     logit_s<<"  roi_plus : SVD method \n";
     logit_s<<"  nnls : Non-Negative Least Squares \n";
+#if defined(_BUILD_WITH_METAL)
+    logit_s<<"  gpu_nnls : GPU-accelerated NNLS using Apple Metal \n";
+#elif defined(_BUILD_WITH_CUDA)
+    logit_s<<"  gpu_nnls : GPU-accelerated NNLS using NVIDIA CUDA \n";
+#endif
     logit_s<<"  tails : Fit with multiple parameters \n";
     logit_s<<"  matrix : Fit with locked parameters \n\n";
     logit_s<<"Dataset: "<<"\n";
     logit_s<<"--dir : Dataset directory \n";
-    logit_s<<"--files : Dataset files: comma (',') separated if multiple \n";    
+    logit_s<<"--files : Dataset files: comma (',') separated if multiple \n";
+    logit_s<<"--files-prefix : Filename template used with --files-range. Use %d for no padding or %Nd/%0Nd\n";
+    logit_s<<"                 for N-digit zero padding (for example, Scan_%4d.h5).\n";
+    logit_s<<"--files-range : Inclusive START:END scan-number range used with --files-prefix (for example, 1:100).\n";
 #ifdef _BUILD_WITH_ZMQ
     logit_s<<"Network: \n";
     logit_s<<"--streamin [source ip] : Accept a ZMQ stream of spectra to process. Source ip defaults to localhost (must compile with -DBUILD_WITH_ZMQ option) \n";
@@ -155,10 +168,14 @@ void help()
     logit_s<<"xrf_maps --fit roi,matrix --dir /data/dataset1 \n";
     logit_s<<"   Perform roi and matrix analysis on the directory /data/dataset1 but only process scan1 and scan2 \n";
     logit_s<<"xrf_maps --fit roi,matrix --dir /data/dataset1 --files scan1.mda,scan2.mda \n";
+    logit_s<<"   Process Scan_0001.h5 through Scan_0100.h5 using a generated filename list \n";
+    logit_s<<"xrf_maps --fit roi,matrix --dir /data/dataset1 --files-prefix 'Scan_%4d.h5' --files-range 1:100 \n";
     logit_s<<"   Perform roi, matrix, and nnls  analysis on the directory /data/dataset1, use maps_standard.txt information for quantification \n";
     logit_s<<"xrf_maps --fit roi,matrix,nnls --quantify-with maps_standard.txt --dir /data/dataset1 \n";
     logit_s<<"   Perform optimization of an integrated roi spectra \n";
     logit_s<<"xrf_maps  --optimize-rois --quantify-rois-with maps_standardinfo.txt --quantify-fit roi,matrix,nnls --dir /data/dataset1 \n";
+    logit_s<<"   Generate element statistics for detectors 0 through 3, including matching ROIs \n";
+    logit_s<<"xrf_maps --generate-stats --detector-range 0:3 --dir /data/dataset1 \n";
 }
 
 // ----------------------------------------------------------------------------
@@ -469,10 +486,18 @@ int set_dir_and_files(Command_Line_Parser& clp, data_struct::Analysis_Job<T_real
     //We save our ouput file in $dataset_directory/img.dat  Make sure we create this directory if it doesn't exist
     io::file::check_and_create_dirs(analysis_job.output_dir);
 
+    const std::optional<std::vector<std::string>> generated_files =
+        dataset_file_selection::generated_filenames_from_options(clp);
+
     //Look if files were specified
     std::string dset_file = clp.get_option("--files");
+    if (generated_files.has_value())
+    {
+        analysis_job.dataset_files = *generated_files;
+        analysis_job.optimize_dataset_files = *generated_files;
+    }
     //if they were not then look for them in $dataset_directory/mda
-    if (dset_file.length() < 1 || dset_file == "all")
+    else if (dset_file.length() < 1 || dset_file == "all")
     {
         std::vector<std::string> flist;
 
@@ -1015,6 +1040,68 @@ int run_h5_file_updates(Command_Line_Parser& clp)
 
 // ----------------------------------------------------------------------------
 
+int run_generate_statistics(Command_Line_Parser& clp)
+{
+    data_struct::Analysis_Job<double> analysis_job;
+    set_detectors(clp, analysis_job);
+
+    std::string dataset_dir = clp.get_option("--dir");
+    if (dataset_dir.empty())
+    {
+        logE << "--generate-stats requires --dir\n";
+        return -1;
+    }
+    if (dataset_dir.back() != DIR_END_CHAR) dataset_dir += DIR_END_CHAR;
+    std::replace(dataset_dir.begin(), dataset_dir.end(), '/', DIR_END_CHAR);
+    analysis_job.dataset_directory = dataset_dir;
+    analysis_job.output_dir = dataset_dir;
+    if (clp.option_exists("--output-dir"))
+    {
+        analysis_job.output_dir = clp.get_option("--output-dir");
+        if (analysis_job.output_dir.empty())
+        {
+            logE << "Please enter a proper directory path with --output-dir option\n";
+            return -1;
+        }
+        if (analysis_job.output_dir.back() != DIR_END_CHAR) analysis_job.output_dir += DIR_END_CHAR;
+        std::replace(analysis_job.output_dir.begin(), analysis_job.output_dir.end(), '/', DIR_END_CHAR);
+    }
+
+    const std::optional<std::vector<std::string>> generated_files =
+        dataset_file_selection::generated_filenames_from_options(clp);
+    if (generated_files.has_value())
+    {
+        analysis_job.dataset_files = *generated_files;
+    }
+    else if (clp.option_exists("--files"))
+    {
+        const std::string files_option = clp.get_option("--files");
+        if (files_option == "all")
+        {
+            return generate_element_statistics(analysis_job) ? 0 : -1;
+        }
+        std::stringstream stream(files_option);
+        std::string filename;
+        while (std::getline(stream, filename, ','))
+        {
+            const size_t first = filename.find_first_not_of(" \t\r\n");
+            const size_t last = filename.find_last_not_of(" \t\r\n");
+            if (first != std::string::npos)
+            {
+                analysis_job.dataset_files.push_back(filename.substr(first, last - first + 1));
+            }
+        }
+        if (analysis_job.dataset_files.empty())
+        {
+            logE << "--files did not contain a dataset name\n";
+            return -1;
+        }
+    }
+    return generate_element_statistics(analysis_job) ? 0 : -1;
+}
+
+// ----------------------------------------------------------------------------
+
 int main(int argc, char* argv[])
 {
     try
@@ -1027,6 +1114,28 @@ int main(int argc, char* argv[])
         whole_command_line += std::string(argv[i]) + " ";
     }
     logI << whole_command_line << "\n";
+
+    Command_Line_Parser clp(argc, argv);
+
+    if (clp.option_exists("-h") || clp.option_exists("--help"))
+    {
+        help();
+        return 0;
+    }
+
+    const bool stats_only = clp.option_exists("--generate-stats") &&
+        !clp.option_exists("--optimize-fit-override-params") &&
+        !clp.option_exists("--streamin") && !clp.option_exists("--streamout") &&
+        !clp.option_exists("--fit") && !clp.option_exists("--quantify-with") &&
+        !clp.option_exists("--optimize-rois") && !clp.option_exists("--generate-avg-h5") &&
+        !clp.option_exists("--add-v9layout") && !clp.option_exists("--update-theta") &&
+        !clp.option_exists("--update-amps") && !clp.option_exists("--update-quant-amps") &&
+        !clp.option_exists("--add-exchange") && !clp.option_exists("--export-csv") &&
+        !clp.option_exists("--add_background");
+    if (stats_only)
+    {
+        return run_generate_statistics(clp);
+    }
 
     //Performance measure
     std::chrono::time_point<std::chrono::system_clock> start, end;
@@ -1064,14 +1173,6 @@ int main(int argc, char* argv[])
         return -1;
     }
     
-    Command_Line_Parser clp(argc, argv);
-
-    if (clp.option_exists("-h"))
-    {
-        help();
-        return 0;
-    }
-
     if (clp.option_exists("--optimize-fit-override-params"))
     {
         run_optimization(clp);
@@ -1096,7 +1197,23 @@ int main(int argc, char* argv[])
         run_optimize_rois(clp);
     }
 
-    run_h5_file_updates(clp);
+    if (clp.option_exists("--generate-stats"))
+    {
+        if (run_generate_statistics(clp) != 0)
+        {
+            throw std::runtime_error("Failed to generate element statistics");
+        }
+    }
+
+    const bool has_h5_update = clp.option_exists("--generate-avg-h5") ||
+        clp.option_exists("--add-v9layout") || clp.option_exists("--update-theta") ||
+        clp.option_exists("--update-amps") || clp.option_exists("--update-quant-amps") ||
+        clp.option_exists("--add-exchange") || clp.option_exists("--export-csv") ||
+        clp.option_exists("--add_background");
+    if (!clp.option_exists("--generate-stats") || has_h5_update)
+    {
+        run_h5_file_updates(clp);
+    }
 
     end = std::chrono::system_clock::now();
     std::chrono::duration<double> elapsed_seconds = end - start;

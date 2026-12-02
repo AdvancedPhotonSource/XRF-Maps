@@ -75,9 +75,12 @@ DLL_EXPORT bool load_integrated_spectra(std::string path, data_struct::Spectra<T
     if (paramFileStream.is_open())
     {
         //paramFileStream.exceptions(std::ifstream::failbit | std::ifstream::badbit);
-        paramFileStream.exceptions(std::ifstream::failbit);
+        paramFileStream.exceptions(std::ifstream::badbit);
         //std::string line;
         std::string tag;
+        bool channels_declared = false;
+        bool data_loaded = false;
+        bool live_time_declared = false;
         try
         {
             for (std::string line; std::getline(paramFileStream, line, '\n'); )
@@ -129,6 +132,7 @@ DLL_EXPORT bool load_integrated_spectra(std::string path, data_struct::Spectra<T
                     {
                         spectra.resize(ivalue);
                         spectra.Zero(ivalue);
+                        channels_declared = true;
                     }
                     else
                     {
@@ -173,6 +177,7 @@ DLL_EXPORT bool load_integrated_spectra(std::string path, data_struct::Spectra<T
                     value.erase(std::remove(value.begin(), value.end(), ' '), value.end());
                     float fvalue = parse_input_real<T_real>(value);
                     spectra.elapsed_livetime(fvalue);
+                    live_time_declared = true;
                 }
                 else if (tag == "CAL_OFFSET")
                 {
@@ -250,7 +255,7 @@ DLL_EXPORT bool load_integrated_spectra(std::string path, data_struct::Spectra<T
                         }
 
                         value = value.substr(f_idx + 1);
-                        if (value[0] == '"')
+                        if (!value.empty() && value[0] == '"')
                         {
                             f_idx = value.find('"', 1);
                             if (f_idx != std::string::npos)
@@ -282,6 +287,11 @@ DLL_EXPORT bool load_integrated_spectra(std::string path, data_struct::Spectra<T
                 }
                 else if (tag == "DATA")
                 {
+                    if (!channels_declared)
+                    {
+                        logE << "DATA encountered before a valid CHANNELS entry in " << path << "\n";
+                        return false;
+                    }
                     for (Eigen::Index i = 0; i < spectra.size(); i++)
                     {
                         std::string value;
@@ -292,7 +302,11 @@ DLL_EXPORT bool load_integrated_spectra(std::string path, data_struct::Spectra<T
                         float fvalue = parse_input_real<T_real>(value);
                         spectra[i] = fvalue;
                     }
-                    spectra.recalc_elapsed_livetime();
+                    if (!live_time_declared)
+                    {
+                        spectra.recalc_elapsed_livetime();
+                    }
+                    data_loaded = true;
                 }
             }
         }
@@ -305,12 +319,16 @@ DLL_EXPORT bool load_integrated_spectra(std::string path, data_struct::Spectra<T
                     << "\nfailbit: " << paramFileStream.fail()
                     << "\neofbit: " << paramFileStream.eof()
                     << "\nbadbit: " << paramFileStream.bad() << "\n";
-                return false;
             }
+            else
+            {
+                logE << "Failed to parse " << path << ": " << e.what() << "\n";
+            }
+            return false;
         }
 
         paramFileStream.close();
-        return true;
+        return channels_declared && data_loaded;
     }
     return false;
 
@@ -392,6 +410,11 @@ DLL_EXPORT bool save_integrated_spectra(std::string path, const data_struct::Spe
         }
 
         paramFileStream.close();
+        if (paramFileStream.fail())
+        {
+            logE << "Failed while writing " << path << "\n";
+            return false;
+        }
         return true;
     }
     return false;
