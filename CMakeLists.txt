@@ -98,6 +98,12 @@ option(BUILD_WITH_METAL "Build the GPU_NNLS fit routine with Metal compute (Appl
 option(BUILD_WITH_PYBIND11 "Build python binding with PyBind11" OFF)
 option(BUILD_WITH_ZMQ "Build with ZeroMQ" OFF)
 option(BUILD_WITH_QT "Build with QT" OFF)
+# pva_xrf: EPICS pvAccess live-streaming fit app (C++ port of bin/pva_xrf.py).
+# Requires BUILD_WITH_ZMQ=ON because the app streams fit results through
+# Spectra_Net_Streamer, which is only compiled with _BUILD_WITH_ZMQ.
+option(BUILD_WITH_PVA "Build the EPICS PVA streaming app (pva_xrf). Requires BUILD_WITH_ZMQ=ON" OFF)
+set(EPICS_BASE "/local/epics-base" CACHE PATH "EPICS base install (pvAccess/pvaClient/Channel Access)")
+set(EPICS_HOST_ARCH "linux-x86_64" CACHE STRING "EPICS host architecture subdir under lib/ and include/os/")
 option(BUILD_STATIC "Static build libxrf_io and libxrf_fit" OFF)
 # If compiled on some intel mahcines this causes crashes so let user set it for compile
 option(AVX512 "Compule with arch AVX512 on MSVC" OFF)
@@ -603,7 +609,57 @@ IF (BUILD_WITH_OPENCL)
     target_link_libraries(xrf_maps PRIVATE clblast)
 ENDIF()
 
-install(TARGETS xrf_maps libxrf_io libxrf_fit 
+# ---- pva_xrf: EPICS PVA live streaming fit app (C++ port of bin/pva_xrf.py) ----
+IF (BUILD_WITH_PVA)
+  IF (NOT BUILD_WITH_ZMQ)
+    message(FATAL_ERROR "BUILD_WITH_PVA requires BUILD_WITH_ZMQ=ON (the app streams fit results through Spectra_Net_Streamer).")
+  ENDIF()
+
+  set(EPICS_LIB_DIR "${EPICS_BASE}/lib/${EPICS_HOST_ARCH}")
+
+  add_executable(pva_xrf
+    src/pva_stream/pva_xrf.cpp
+  )
+
+  set_target_properties(pva_xrf PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+  )
+
+  target_include_directories(pva_xrf PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/support/eigen-git-mirror
+    ${EPICS_BASE}/include
+    ${EPICS_BASE}/include/os/Linux
+    ${EPICS_BASE}/include/compiler/gcc
+  )
+
+  target_link_directories(pva_xrf PRIVATE ${EPICS_LIB_DIR})
+
+  target_link_libraries(pva_xrf PRIVATE
+    libxrf_io libxrf_fit
+    netCDF::netcdf yaml-cpp::yaml-cpp JsonCpp::JsonCpp NLopt::nlopt
+    cppzmq cppzmq-static
+    pvaClient pvAccess pvData nt ca Com
+    ${CMAKE_THREAD_LIBS_INIT}
+  )
+
+  if(TARGET hdf5::hdf5-shared)
+    target_link_libraries(pva_xrf PRIVATE hdf5::hdf5-shared)
+  endif()
+
+  foreach(CompilerFlag ${CompilerFlags})
+    set_target_properties(pva_xrf PROPERTIES ${CompilerFlag} ${PROJECT_SOURCE_DIR}/bin)
+  endforeach()
+
+  set_target_properties(pva_xrf PROPERTIES
+    BUILD_RPATH   "${EPICS_LIB_DIR};$ORIGIN"
+    INSTALL_RPATH "${EPICS_LIB_DIR};$ORIGIN"
+  )
+ENDIF()
+
+install(TARGETS xrf_maps libxrf_io libxrf_fit
         EXPORT xrfmaps-export
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
