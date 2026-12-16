@@ -50,6 +50,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "core/process_streaming.h"
 #include "core/process_whole.h"
 #include "core/element_statistics.h"
+#include "data_struct/element_info_xraylib.h"
 #include <cctype>
 #include <cmath>
 #include <stdexcept>
@@ -131,6 +132,8 @@ void help()
 	logit_s << "--update-amps <us_amp>,<ds_amp>: Updates upstream and downstream amps if they changed inbetween scans.\n";
 	logit_s << "--update-quant-amps <us_amp>,<ds_amp>: Updates upstream and downstream amps for quantification if they changed inbetween scans.\n";
     logit_s<<"--quick-and-dirty : Integrate the detector range into 1 spectra.\n";
+    logit_s<<"--use-xraylib : Take all x-ray properties from xraylib instead of reference/xrf_library.csv\n";
+    logit_s<<"                and reference/henke.xdr (must compile with -DBUILD_WITH_XRAYLIB=ON) \n";
 //	logit_s<< "--mem-limit <limit> : Limit the memory usage. Append M for megabytes or G for gigabytes\n";
     logit_s<<"--optimize-fit-override-params : <int> Integrate the 8 largest mda datasets and fit with multiple params.\n"<<
                "  0 = use override file\n  1 = matrix batch fit\n  2 = batch fit without tails\n  3 = batch fit with tails\n  4 = batch fit with free E, everything else fixed \n  5 = batch fit without tails, and fit energy quadratic\n";
@@ -1162,17 +1165,43 @@ int main(int argc, char* argv[])
     }
 
     //load element information
-    if (false == io::file::load_element_info<float>(element_henke_filename, element_csv_filename))
+    if (clp.option_exists("--use-xraylib"))
     {
-        logE << "loading element information: " << "\n";
+#ifdef _BUILD_WITH_XRAYLIB
+        // Replaces both reference files: xraylib supplies the line energies, yields,
+        // edges and jump factors that xrf_library.csv holds, and the scattering factors
+        // that henke.xdr holds. Neither file is read in this mode.
+        if (false == data_struct::load_element_info_from_xraylib<float>())
+        {
+            logE << "loading element information from xraylib" << "\n";
+            return -1;
+        }
+        if (false == data_struct::load_element_info_from_xraylib<double>())
+        {
+            logE << "loading element information from xraylib" << "\n";
+            return -1;
+        }
+#else
+        logE << "--use-xraylib was given but this build does not include xraylib. "
+             << "Rebuild with -DBUILD_WITH_XRAYLIB=ON.\n";
         return -1;
+#endif
     }
-    if (false == io::file::load_element_info<double>(element_henke_filename, element_csv_filename))
+    else
     {
-        logE << "loading element information: " << "\n";
-        return -1;
+        if (false == io::file::load_element_info<float>(element_henke_filename, element_csv_filename))
+        {
+            logE << "loading element information: " << "\n";
+            return -1;
+        }
+        if (false == io::file::load_element_info<double>(element_henke_filename, element_csv_filename))
+        {
+            logE << "loading element information: " << "\n";
+            return -1;
+        }
     }
-    
+
+
     if (clp.option_exists("--optimize-fit-override-params"))
     {
         run_optimization(clp);

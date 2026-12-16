@@ -320,28 +320,40 @@ void Fit_Element_Map<T_real>::generate_energy_ratio(T_real energy, T_real ratio,
 
     T_real constant = RE * ((T_real)1.0e-16 * wavelength_angstroms * wavelength_angstroms) * molecules_per_cc / ((T_real)2.0 * (T_real)M_PI);
 
-    size_t hi_e_ind;
-    size_t lo_e_ind;
-    T_real lower_energy;
-    T_real high_energy;
-
-    _element_info->get_energies_between(e_tmp, &lower_energy, &high_energy, &lo_e_ind, &hi_e_ind);
-
-    T_real ln_lower_energy = std::log(lower_energy);
-    T_real ln_higher_energy = std::log(high_energy);
-    if (ln_lower_energy == ln_higher_energy)
+    if (data_struct::get_use_xraylib())
     {
-        mu_fraction = 0.0f;
+        // In xraylib mode there is no Henke energy grid to bracket, and
+        // f2_atomic_scattering_imaginary is empty: get_f2 evaluates f'' at e_tmp
+        // directly. Indexing the grid here would read out of bounds.
+        T_real beta = constant * detector_element->get_f2(e_tmp);
+
+        mu_fraction = (e_tmp * (T_real)4.0 * (T_real)M_PI * beta) / (density * (T_real)1.239852) * (T_real)10000.0;
     }
     else
     {
-        T_real fraction = (std::log(e_tmp) - ln_lower_energy) / (ln_higher_energy - ln_lower_energy);
-        T_real ln_f2_lower = std::log(std::abs(detector_element->f2_atomic_scattering_imaginary[lo_e_ind]));
-        T_real ln_f2_higher = std::log(std::abs(detector_element->f2_atomic_scattering_imaginary[hi_e_ind]));
-        T_real f2 = std::exp(ln_f2_lower + fraction * (ln_f2_higher - ln_f2_lower));
-        T_real beta = constant * f2;
+        size_t hi_e_ind;
+        size_t lo_e_ind;
+        T_real lower_energy;
+        T_real high_energy;
 
-        mu_fraction = (e_tmp * (T_real)4.0 * (T_real)M_PI * beta) / (density * (T_real)1.239852) * (T_real)10000.0;
+        _element_info->get_energies_between(e_tmp, &lower_energy, &high_energy, &lo_e_ind, &hi_e_ind);
+
+        T_real ln_lower_energy = std::log(lower_energy);
+        T_real ln_higher_energy = std::log(high_energy);
+        if (ln_lower_energy == ln_higher_energy)
+        {
+            mu_fraction = 0.0f;
+        }
+        else
+        {
+            T_real fraction = (std::log(e_tmp) - ln_lower_energy) / (ln_higher_energy - ln_lower_energy);
+            T_real ln_f2_lower = std::log(std::abs(detector_element->f2_atomic_scattering_imaginary[lo_e_ind]));
+            T_real ln_f2_higher = std::log(std::abs(detector_element->f2_atomic_scattering_imaginary[hi_e_ind]));
+            T_real f2 = std::exp(ln_f2_lower + fraction * (ln_f2_higher - ln_f2_lower));
+            T_real beta = constant * f2;
+
+            mu_fraction = (e_tmp * (T_real)4.0 * (T_real)M_PI * beta) / (density * (T_real)1.239852) * (T_real)10000.0;
+        }
     }
     if (false == std::isfinite(mu_fraction))
     {
