@@ -10,7 +10,7 @@ jobs:
     timeoutInMinutes: 360
     cancelTimeoutInMinutes: 180
     pool:
-      vmImage: 'windows-latest'    
+      vmImage: 'windows-2022'
     steps:
     - checkout: self
       submodules: true
