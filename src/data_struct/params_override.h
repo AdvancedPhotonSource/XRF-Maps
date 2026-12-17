@@ -87,6 +87,10 @@ public:
         us_amp_sens_unit = "";
         ds_amp_sens_num = 1;
         ds_amp_sens_unit = "";
+        us_amp_sens_num_set = false;
+        us_amp_sens_unit_set = false;
+        ds_amp_sens_num_set = false;
+        ds_amp_sens_unit_set = false;
         theta_pv = "";
         sr_current = 0.0;
         US_IC = 0.0;
@@ -116,6 +120,10 @@ public:
         us_amp_sens_unit = "";
         ds_amp_sens_num = 1;
         ds_amp_sens_unit = "";
+        us_amp_sens_num_set = false;
+        us_amp_sens_unit_set = false;
+        ds_amp_sens_num_set = false;
+        ds_amp_sens_unit_set = false;
         theta_pv = "";
         sr_current = 0.0;
         US_IC = 0.0;
@@ -295,6 +303,14 @@ public:
     std::string us_amp_sens_unit;
     T_real ds_amp_sens_num;
     std::string ds_amp_sens_unit;
+
+    // True when the corresponding value came from an override file, as opposed to
+    // being left at its constructor default. Used to decide whether the scan's own
+    // extra_pvs may supply it; the override file always wins when it specifies one.
+    bool us_amp_sens_num_set;
+    bool us_amp_sens_unit_set;
+    bool ds_amp_sens_num_set;
+    bool ds_amp_sens_unit_set;
 
     std::string polarity_pattern;
 

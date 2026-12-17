@@ -241,7 +241,30 @@ T_real translate_sens_num(std::string value)
     }
     return -1;
 }
-  
+
+// Translate an EPICS sensitivity-unit mbbo menu index into its unit string.
+// Returns "" if the value is not a recognized index.
+inline std::string translate_sens_unit(std::string value)
+{
+    if (value == "0")
+    {
+        return "pA/V";
+    }
+    else if (value == "1")
+    {
+        return "nA/V";
+    }
+    else if (value == "2")
+    {
+        return "uA/V";
+    }
+    else if (value == "3")
+    {
+        return "mA/V";
+    }
+    return "";
+}
+
 template<typename T_real>
 DLL_EXPORT bool load_parameters_override(std::string path, Params_Override<T_real> &params_override)
 {
@@ -622,6 +645,7 @@ DLL_EXPORT bool load_parameters_override(std::string path, Params_Override<T_rea
                         value.erase(std::remove(value.begin(), value.end(), ' '), value.end());
                         value.erase(std::remove(value.begin(), value.end(), '%'), value.end());
                         params_override.us_amp_sens_num = translate_sens_num<T_real>(value);
+                        params_override.us_amp_sens_num_set = true;
                     }
                     else if (tag == "US_AMP_SENS_UNIT")
                     {
@@ -631,21 +655,11 @@ DLL_EXPORT bool load_parameters_override(std::string path, Params_Override<T_rea
                         value.erase(std::remove(value.begin(), value.end(), '\r'), value.end());
                         value.erase(std::remove(value.begin(), value.end(), ' '), value.end());
                         value.erase(std::remove(value.begin(), value.end(), '%'), value.end());
-                        if (value == "0")
+                        std::string us_unit = translate_sens_unit(value);
+                        if (us_unit.length() > 0)
                         {
-                            params_override.us_amp_sens_unit = "pA/V";
-                        }
-                        else if (value == "1")
-                        {
-                            params_override.us_amp_sens_unit = "nA/V";
-                        }
-                        else if (value == "2")
-                        {
-                            params_override.us_amp_sens_unit = "uA/V";
-                        }
-                        else if (value == "3")
-                        {
-                            params_override.us_amp_sens_unit = "mA/V";
+                            params_override.us_amp_sens_unit = us_unit;
+                            params_override.us_amp_sens_unit_set = true;
                         }
                     }
                     else if (tag == "DS_AMP_SENS_NUM")
@@ -657,6 +671,7 @@ DLL_EXPORT bool load_parameters_override(std::string path, Params_Override<T_rea
                         value.erase(std::remove(value.begin(), value.end(), ' '), value.end());
                         value.erase(std::remove(value.begin(), value.end(), '%'), value.end());
                         params_override.ds_amp_sens_num = translate_sens_num<T_real>(value);
+                        params_override.ds_amp_sens_num_set = true;
                     }
                     else if (tag == "DS_AMP_SENS_UNIT")
                     {
@@ -666,21 +681,11 @@ DLL_EXPORT bool load_parameters_override(std::string path, Params_Override<T_rea
                         value.erase(std::remove(value.begin(), value.end(), '\r'), value.end());
                         value.erase(std::remove(value.begin(), value.end(), ' '), value.end());
                         value.erase(std::remove(value.begin(), value.end(), '%'), value.end());
-                        if (value == "0")
+                        std::string ds_unit = translate_sens_unit(value);
+                        if (ds_unit.length() > 0)
                         {
-                            params_override.ds_amp_sens_unit = "pA/V";
-                        }
-                        else if (value == "1")
-                        {
-                            params_override.ds_amp_sens_unit = "nA/V";
-                        }
-                        else if (value == "2")
-                        {
-                            params_override.ds_amp_sens_unit = "uA/V";
-                        }
-                        else if (value == "3")
-                        {
-                            params_override.ds_amp_sens_unit = "mA/V";
+                            params_override.ds_amp_sens_unit = ds_unit;
+                            params_override.ds_amp_sens_unit_set = true;
                         }
 
                     }
@@ -692,6 +697,7 @@ DLL_EXPORT bool load_parameters_override(std::string path, Params_Override<T_rea
                         value.erase(std::remove(value.begin(), value.end(), '\r'), value.end());
                         value.erase(std::remove(value.begin(), value.end(), ' '), value.end());
                         params_override.us_amp_sens_num = parse_input_real<T_real>(value);
+                        params_override.us_amp_sens_num_set = true;
                     }
                     else if (tag == "US_AMP_UNIT")
                     {
@@ -701,6 +707,7 @@ DLL_EXPORT bool load_parameters_override(std::string path, Params_Override<T_rea
                         value.erase(std::remove(value.begin(), value.end(), '\r'), value.end());
                         value.erase(std::remove(value.begin(), value.end(), ' '), value.end());
                         params_override.us_amp_sens_unit = value;
+                        params_override.us_amp_sens_unit_set = true;
                     }
                     else if (tag == "DS_AMP_NUM")
                     {
@@ -710,6 +717,7 @@ DLL_EXPORT bool load_parameters_override(std::string path, Params_Override<T_rea
                         value.erase(std::remove(value.begin(), value.end(), '\r'), value.end());
                         value.erase(std::remove(value.begin(), value.end(), ' '), value.end());
                         params_override.ds_amp_sens_num = parse_input_real<T_real>(value);
+                        params_override.ds_amp_sens_num_set = true;
                     }
                     else if (tag == "DS_AMP_UNIT")
                     {
@@ -719,6 +727,7 @@ DLL_EXPORT bool load_parameters_override(std::string path, Params_Override<T_rea
                         value.erase(std::remove(value.begin(), value.end(), '\r'), value.end());
                         value.erase(std::remove(value.begin(), value.end(), ' '), value.end());
                         params_override.ds_amp_sens_unit = value;
+                        params_override.ds_amp_sens_unit_set = true;
                     }
                     else if (tag == "BE_WINDOW_THICKNESS")
                     {

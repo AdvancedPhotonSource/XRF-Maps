@@ -142,8 +142,22 @@ public:
     Scan_Info()
     {
         has_netcdf = false;
-        
+        clear_amp_sens();
     }
+
+    // Amplifier sensitivities recovered from the scan's extra_pvs, already
+    // translated from EPICS mbbo menu indexes into real values / unit strings.
+    // us_amp_sens_num < 0 means "not present in this scan's extra_pvs".
+    void clear_amp_sens()
+    {
+        us_amp_sens_num = (T_real)-1.0;
+        us_amp_sens_unit = "";
+        ds_amp_sens_num = (T_real)-1.0;
+        ds_amp_sens_unit = "";
+    }
+
+    bool has_us_amp_sens_num() const { return us_amp_sens_num >= (T_real)0.0; }
+    bool has_ds_amp_sens_num() const { return ds_amp_sens_num >= (T_real)0.0; }
     
     ~Scan_Info()
     {
@@ -171,7 +185,13 @@ public:
     Scan_Meta_Info<T_real> meta_info;
     std::unordered_map<std::string, std::shared_ptr<Scaler_Map<T_real>>> scaler_maps;
     std::vector<Extra_PV> extra_pvs;
-    bool has_netcdf; 
+    bool has_netcdf;
+
+    // Amplifier sensitivities found in extra_pvs via Scaler_Lookup. See clear_amp_sens().
+    T_real us_amp_sens_num;
+    std::string us_amp_sens_unit;
+    T_real ds_amp_sens_num;
+    std::string ds_amp_sens_unit;
 };
 
 TEMPLATE_CLASS_DLL_EXPORT Scan_Info<float>;

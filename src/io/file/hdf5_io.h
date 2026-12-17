@@ -8875,34 +8875,26 @@ public:
 
         if (params_override != nullptr)
         {
-            // if us_amps is not set in override file, search for it in extra_pvs
-            if (params_override->us_amp_sens_num == -1 || params_override->ds_amp_sens_num == -1)
+            // For any amp sensitivity the override file did not specify, fall back to
+            // the value the dataset reader recovered from the scan's own extra_pvs.
+            // The reader has to capture these while the original PV name is still
+            // available, since it rewrites extra_pvs names to their scaler labels and
+            // Scaler_Lookup is keyed on the PV, not the label.
+            if (scan_info.has_us_amp_sens_num() && params_override->us_amp_sens_num_set == false)
             {
-                std::string label = "";
-                std::string beamline = "";
-                bool is_time_normalized = false;
-                for (auto& itr : scan_info.extra_pvs)
-                {
-                    if (data_struct::Scaler_Lookup::inst()->search_pv(itr.name, label, is_time_normalized, beamline))
-                    {
-                        if (label == STR_US_AMP_NUM_UPPR)
-                        {
-                            params_override->us_amp_sens_num = parse_input_real<T_real>(itr.value);
-                        }
-                        else if (label == STR_US_AMP_UNIT_UPPR)
-                        {
-                            params_override->us_amp_sens_unit = itr.value;
-                        }
-                        if (label == STR_DS_AMP_NUM_UPPR)
-                        {
-                            params_override->ds_amp_sens_num = parse_input_real<T_real>(itr.value);
-                        }
-                        else if (label == STR_DS_AMP_UNIT_UPPR)
-                        {
-                            params_override->ds_amp_sens_unit = itr.value;
-                        }
-                    }
-                }
+                params_override->us_amp_sens_num = scan_info.us_amp_sens_num;
+            }
+            if (scan_info.us_amp_sens_unit.length() > 0 && params_override->us_amp_sens_unit_set == false)
+            {
+                params_override->us_amp_sens_unit = scan_info.us_amp_sens_unit;
+            }
+            if (scan_info.has_ds_amp_sens_num() && params_override->ds_amp_sens_num_set == false)
+            {
+                params_override->ds_amp_sens_num = scan_info.ds_amp_sens_num;
+            }
+            if (scan_info.ds_amp_sens_unit.length() > 0 && params_override->ds_amp_sens_unit_set == false)
+            {
+                params_override->ds_amp_sens_unit = scan_info.ds_amp_sens_unit;
             }
 
             if (!_save_scalers(maps_grp_id, scan_info.scaler_maps, params_override->us_amp_sens_num, params_override->us_amp_sens_unit, params_override->ds_amp_sens_num, params_override->ds_amp_sens_unit)) return false;
