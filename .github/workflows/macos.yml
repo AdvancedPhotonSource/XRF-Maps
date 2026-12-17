@@ -1,0 +1,65 @@
+name: CMake macOS
+
+on: [push]
+
+env:
+  # Customize the CMake build type here (Release, Debug, RelWithDebInfo, etc.)
+  BUILD_TYPE: Release
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: 'recursive'
+    - name: Gen vcpkg
+      run: ./vcpkg/bootstrap-vcpkg.sh
+    - name: Restore cached vcpkg
+      id: cache-vcpkg-restore
+      uses: actions/cache/restore@v3
+      with:
+        path: vcpkg/installed
+        key: ${{ runner.os }}-vcpkg
+    - name: Run vcpkg
+      if: ${{ steps.cache-vcpkg-restore.outputs.cache-hit != 'true' }}
+      run: ./vcpkg/vcpkg install hdf5 netcdf-c yaml-cpp zeromq cppzmq jsoncpp nlopt
+    - name: Save vcpkg cache
+      id: cache-vcpkg-save
+      uses: actions/cache/save@v3
+      with:
+        path: vcpkg/installed
+        key: ${{ runner.os }}-vcpkg
+    - name: Create Build Environment
+      # Some projects don't allow in-source building, so create a separate build directory
+      # We'll use this as our working directory for all subsequent commands
+      run: cmake -E make_directory ${{github.workspace}}/build
+    - name: Configure CMake
+      shell: bash
+      working-directory: ${{github.workspace}}/build
+      run: cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DCMAKE_TOOLCHAIN_FILE=./vcpkg/scripts/buildsystems/vcpkg.cmake -DBUILD_WITH_ZMQ=ON
+    - name: Build
+      working-directory: ${{github.workspace}}/build
+      shell: bash
+      # Execute the build.  You can specify a specific target with "--target <NAME>"
+      run: cmake --build . --config $BUILD_TYPE
+    - name: Test
+      working-directory: ${{github.workspace}}/bin
+      shell: bash
+      run: |
+        ls -lh ${{github.workspace}}/vcpkg/installed/arm64-osx/lib
+        #export DYLD_LIBRARY_PATH=${{github.workspace}}/vcpkg/installed/arm64-osx/bin
+        ./xrf_maps
+    - name: Cp Ref to Install
+      working-directory: ${{github.workspace}}
+      shell: bash
+      run: |
+        mkdir install
+        rsync -RavzP reference install
+        rsync -RavzP bin install
+        cd install
+        echo '{"branchName":"${{ github.ref }}","commitHash":"${{ github.sha }}"}' >> version.json
+    - uses: actions/upload-artifact@v4
+      with:
+        name: XRF-Maps_macos-latest_arm64
+        path: ${{github.workspace}}/install/
