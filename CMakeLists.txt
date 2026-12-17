@@ -97,6 +97,11 @@ set(EIGEN3_INCLUDES "${PROJECT_SOURCE_DIR}/src/support/eigen-git-mirror" CACHE P
 option(BUILD_WITH_METAL "Build the GPU_NNLS fit routine with Metal compute (Apple only)" OFF)
 option(BUILD_WITH_PYBIND11 "Build python binding with PyBind11" OFF)
 option(BUILD_WITH_ZMQ "Build with ZeroMQ" OFF)
+# xraylib as an alternative source of the atomic/x-ray data that normally comes from
+# reference/xrf_library.csv and reference/henke.xdr. Compiling it in only adds the
+# capability; it is selected at run time with the --use-xraylib argument.
+# Needs the submodule: git submodule update --init src/support/xraylib
+option(BUILD_WITH_XRAYLIB "Build with xraylib, enabling the --use-xraylib argument" OFF)
 option(BUILD_WITH_QT "Build with QT" OFF)
 # pva_xrf: EPICS pvAccess live-streaming fit app (C++ port of bin/pva_xrf.py).
 # Requires BUILD_WITH_ZMQ=ON because the app streams fit results through
@@ -156,6 +161,11 @@ ENDIF()
 IF (BUILD_WITH_ZMQ)
   add_definitions(-D_BUILD_WITH_ZMQ)
   find_package(cppzmq CONFIG REQUIRED)
+ENDIF()
+
+IF (BUILD_WITH_XRAYLIB)
+  add_definitions(-D_BUILD_WITH_XRAYLIB)
+  include(BuildXraylib)
 ENDIF()
 
 IF( NOT EIGEN3_INCLUDES )
@@ -273,6 +283,7 @@ set(libxrf_fit_HEADERS
     src/data_struct/quantification_standard.h
     src/data_struct/element_quant.h
     src/data_struct/element_info.h
+    src/data_struct/element_info_xraylib.h
     src/data_struct/scaler_lookup.h
     src/data_struct/fit_parameters.h
     src/data_struct/fit_element_map.h
@@ -306,6 +317,7 @@ set(libxrf_fit_HEADERS
 set(libxrf_fit_SOURCE
     src/data_struct/quantification_standard.cpp
     src/data_struct/element_info.cpp
+    src/data_struct/element_info_xraylib.cpp
     src/data_struct/scaler_lookup.cpp
     src/data_struct/fit_parameters.cpp
     src/data_struct/fit_element_map.cpp
@@ -585,6 +597,11 @@ ELSEIF (UNIX)
 ENDIF()
 
 target_link_libraries(libxrf_fit PRIVATE NLopt::nlopt ${CMAKE_THREAD_LIBS_INIT} )
+IF (BUILD_WITH_XRAYLIB)
+  # PRIVATE: only element_info*.cpp call into xraylib, and the static archive is
+  # absorbed into libxrf_fit, so nothing downstream needs to link it again.
+  target_link_libraries(libxrf_fit PRIVATE xraylib_static)
+ENDIF()
 IF (WIN32)
   target_link_libraries(libxrf_io PRIVATE libxrf_fit netCDF::netcdf hdf5::hdf5-shared yaml-cpp::yaml-cpp JsonCpp::JsonCpp NLopt::nlopt ${CMAKE_THREAD_LIBS_INIT} )
   target_link_libraries (xrf_maps PRIVATE libxrf_io libxrf_fit netCDF::netcdf hdf5::hdf5-shared yaml-cpp::yaml-cpp JsonCpp::JsonCpp NLopt::nlopt ${CMAKE_THREAD_LIBS_INIT} )

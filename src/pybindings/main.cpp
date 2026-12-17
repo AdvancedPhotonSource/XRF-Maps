@@ -22,6 +22,7 @@
 #include "fitting/routines/nnls_fit_routine.h"
 #include "data_struct/analysis_job.h"
 #include "data_struct/stream_block.h"
+#include "data_struct/element_info_xraylib.h"
 #include "io/net/basic_serializer.h"
 
 #include "io/file/hl_file_io.h"
@@ -929,6 +930,17 @@ PYBIND11_MODULE(pyxrfmaps, m) {
     m.def("generate_fit_routine", &io::file::generate_fit_routine<float>);
     m.def("init_analysis_job_detectors", &io::file::init_analysis_job_detectors<float>, py::call_guard<py::gil_scoped_release>());
     m.def("load_element_info", &io::file::load_element_info<float>, py::call_guard<py::gil_scoped_release>());
+    // xraylib alternative to load_element_info: no reference files, and it switches
+    // the scattering-factor path over to xraylib as well. Returns False in a build
+    // without BUILD_WITH_XRAYLIB. Call it once, before starting any worker threads.
+    m.def("load_element_info_from_xraylib", &data_struct::load_element_info_from_xraylib<float>,
+          py::call_guard<py::gil_scoped_release>(),
+          "Fill the element info singleton from xraylib instead of xrf_library.csv and henke.xdr.");
+    m.def("set_use_xraylib", &data_struct::set_use_xraylib,
+          "Select xraylib (True) or the Henke tables (False) for scattering factors. "
+          "load_element_info_from_xraylib() already sets this; turning it back off after "
+          "that call leaves no f1/f2 data to fall back on.");
+    m.def("get_use_xraylib", &data_struct::get_use_xraylib);
     m.def("load_and_integrate_spectra_volume", &io::file::load_and_integrate_spectra_volume<float>, py::call_guard<py::gil_scoped_release>());
    // m.def("load_override_params", &io::load_override_params);
 	m.def("load_override_params", [](std::string dataset_directory,

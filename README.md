@@ -55,6 +55,19 @@ ZeroMQ : http://zeromq.org/area:download
 -DBUILD_WITH_PYBIND11=ON
 -DPYTHON_EXECUTABLE={path to python.exe if not found}
 
+### xraylib as the source of x-ray properties
+
+-DBUILD_WITH_XRAYLIB=ON
+
+Needs the submodule, which `git clone --recurse-submodules` already brings in; in an
+existing checkout run `git submodule update --init src/support/xraylib`. xraylib is
+compiled from that submodule into the build, so no separate install, meson or ninja is
+required.
+
+Building with it only adds the capability. The reference files stay the default: pass
+`--use-xraylib` at run time to take the x-ray properties from xraylib instead. Without
+the flag the build is numerically identical to one made without the option.
+
 # Data Analysis
 
 ## General
@@ -94,6 +107,11 @@ Dataset:
 --files : Dataset files: comma (',') separated if multiple
 --files-prefix : Filename template used with --files-range. Use %d for no padding or %Nd/%0Nd for N-digit zero padding
 --files-range : Inclusive START:END scan-number range used with --files-prefix
+X-ray properties:
+--use-xraylib : Take all x-ray properties (emission line energies, fluorescence yields, absorption
+                edges, jump factors, densities, atomic weights and scattering factors) from xraylib
+                instead of reference/xrf_library.csv and reference/henke.xdr. Neither reference file
+                is read in this mode (must compile with -DBUILD_WITH_XRAYLIB=ON)
 Network:
 --streamin [source ip] : Accept a ZMQ stream of spectra to process. Source ip defaults to localhost (must compile with -DBUILD_WITH_ZMQ option)
 --streamout : Streams the analysis counts over a ZMQ stream (must compile with -DBUILD_WITH_ZMQ option)

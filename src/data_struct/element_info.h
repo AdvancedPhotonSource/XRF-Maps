@@ -72,6 +72,17 @@ inline const std::map<Electron_Shell, std::string> Shell_To_String = { {Electron
 
 DLL_EXPORT Electron_Shell get_shell_by_name(std::string element_name);
 
+/// Selects where x-ray properties come from: the reference/ data files (false, the
+/// default) or xraylib (true). The flag only has an effect in a build configured with
+/// BUILD_WITH_XRAYLIB; otherwise set_use_xraylib(true) logs an error and leaves it off.
+///
+/// This is a process-wide setting read on hot paths (get_f2 / calc_beta) by every
+/// fitting thread. Set it once during start-up, before any worker threads exist, and
+/// never flip it while an analysis is running.
+DLL_EXPORT void set_use_xraylib(bool use_xraylib);
+
+DLL_EXPORT bool get_use_xraylib();
+
 template<typename T_real>
 struct DLL_EXPORT Element_Info
 {
@@ -85,7 +96,9 @@ struct DLL_EXPORT Element_Info
 
     T_real calc_beta(T_real density_val, T_real energy);
 
-    T_real get_f2(T_real energy);
+    // const so callers holding a `const Element_Info*` (the detector element handed to
+    // Fit_Element_Map) can evaluate scattering factors.
+    T_real get_f2(T_real energy) const;
 
     int number;
     std::string name;

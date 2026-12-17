@@ -50,9 +50,43 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "element_info.h"
 #include <cmath>
 
+#ifdef _BUILD_WITH_XRAYLIB
+// Deliberately not <xraylib.h>: that header's K_SHELL macro collides with the
+// Electron_Shell::K_SHELL enumerator used below.
+#include "element_info_xraylib.h"
+#endif
+
 namespace data_struct
 {
-    
+
+// ----------------------------------------------------------------------------
+
+namespace
+{
+    // Written once at start-up (before worker threads exist) and read-only thereafter;
+    // see the contract on set_use_xraylib() in element_info.h.
+    bool s_use_xraylib = false;
+}
+
+void set_use_xraylib(bool use_xraylib)
+{
+#ifdef _BUILD_WITH_XRAYLIB
+    s_use_xraylib = use_xraylib;
+#else
+    if (use_xraylib)
+    {
+        logE << "This build does not include xraylib. Rebuild with -DBUILD_WITH_XRAYLIB=ON to use it.\n";
+    }
+    s_use_xraylib = false;
+#endif
+}
+
+// ----------------------------------------------------------------------------
+
+bool get_use_xraylib()
+{
+    return s_use_xraylib;
+}
 
 // ----------------------------------------------------------------------------
 
@@ -280,6 +314,13 @@ T_real Element_Info<T_real>::calc_beta(T_real density_val, T_real energy)
     size_t low_e_idx=0, high_e_idx=0;
     bool found_indexes = false;
 
+#ifdef _BUILD_WITH_XRAYLIB
+    if (s_use_xraylib)
+    {
+        atwt = (T_real)xraylib_get_atomic_weight(this->number);
+    }
+#endif
+
     ////z = wo+1
     if (atwt != 0.0)
     {
@@ -291,6 +332,14 @@ T_real Element_Info<T_real>::calc_beta(T_real density_val, T_real energy)
     // they are converted to centimeters.
     T_real constant = RE * ((T_real)1.0e-16 * wavelength_angstroms * wavelength_angstroms) * molecules_per_cc / ((T_real)2.0 * (T_real)M_PI);
 
+#ifdef _BUILD_WITH_XRAYLIB
+    if (s_use_xraylib)
+    {
+        // xraylib evaluates f'' at the requested energy itself, so there is no Henke
+        // grid to bracket and log-log interpolate between.
+        return constant * get_f2(energy);
+    }
+#endif
 
     for(size_t i=1; i< energies->size(); i++)
     {
@@ -338,12 +387,19 @@ T_real Element_Info<T_real>::calc_beta(T_real density_val, T_real energy)
 // ----------------------------------------------------------------------------
 
 template<typename T_real>
-T_real Element_Info<T_real>::get_f2(T_real energy)
+T_real Element_Info<T_real>::get_f2(T_real energy) const
 {
     T_real f2 = 0.0;
-   
+
     size_t low_e_idx = 0, high_e_idx = 0;
     bool found_indexes = false;
+
+#ifdef _BUILD_WITH_XRAYLIB
+    if (s_use_xraylib)
+    {
+        return (T_real)xraylib_get_f2(this->number, (double)energy);
+    }
+#endif
 
     for (size_t i = 1; i < energies->size(); i++)
     {
@@ -512,6 +568,14 @@ T_real Element_Info_Map<T_real>::calc_compound_beta(std::string compound_name, T
                 {
                     logE << e.what() << '\n';
                 }
+#ifdef _BUILD_WITH_XRAYLIB
+                if (amt > 0 && s_use_xraylib)
+                {
+                    atwt += (amt * (T_real)xraylib_get_atomic_weight(element_info->number));
+                    f2 += element_info->get_f2(energy);
+                }
+                else
+#endif
                 if (amt > 0 && Element_Weight<T_real>.contains(element_info->number) )
                 {
                     T_real weight = Element_Weight<T_real>.at(element_info->number);
