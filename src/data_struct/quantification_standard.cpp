@@ -51,6 +51,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <string>
 #include <cmath>
+#include <algorithm>
 
 #include "quantification/models/quantification_model.h"
 
@@ -126,7 +127,17 @@ template<typename T_real>
 void Quantification_Standard<T_real>::init_weights_struct(std::string standard_file, std::vector<std::string> element_names, std::vector<T_real> element_weights)
 {
     standard_filename = standard_file;
-    for (size_t i = 0; i < element_names.size(); i++)
+    // Pair them off: the two vectors come from separate lines of maps_standardinfo.txt and
+    // are not guaranteed to be the same length. Indexing element_weights by the name count
+    // read past the end whenever there were fewer weights than names.
+    const size_t count = std::min(element_names.size(), element_weights.size());
+    if (element_names.size() != element_weights.size())
+    {
+        logW << "Standard " << standard_file << " has " << element_names.size()
+             << " element names but " << element_weights.size()
+             << " weights; using the first " << count << ".\n";
+    }
+    for (size_t i = 0; i < count; i++)
     {
         element_standard_weights[element_names[i]] = element_weights[i];
     }

@@ -167,6 +167,13 @@ void Detector<T_real>::update_element_quants(Fitting_Routines routine,
                             name += "_M";
                         }
                         // with 2 standards we can have weights from another standard so we have to check if we have counts
+                        // The routine key itself can also be absent - a standard that was
+                        // never fitted with this routine has no entry at all - and .at()
+                        // would throw out of the middle of quantification.
+                        if (false == standard->element_counts.contains(routine))
+                        {
+                            continue;
+                        }
                         if (standard->element_counts.at(routine).contains(name))
                         {
                             if (ic_quantifier == 0.0)
@@ -224,7 +231,14 @@ void Detector<T_real>::avg_element_quants(Fitting_Routines routine,
                 {
                     if (itr.second > 1.0)
                     {
-                        // index is Z - 1
+                        // index is Z - 1; the dictionary comes from the caller, so guard
+                        // the bounds. Z == 0 would index -1 and Z past the end of the
+                        // curve would write off the end - both out-of-bounds *writes*.
+                        if (itr.first < 1 || (size_t)(itr.first) > element_z_vec->size())
+                        {
+                            logW << "Skipping out of range element Z " << itr.first << " .\n";
+                            continue;
+                        }
                         (* element_z_vec)[itr.first - 1].e_cal_ratio /= itr.second;
                     }
                 }

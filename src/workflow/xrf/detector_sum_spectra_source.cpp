@@ -119,9 +119,15 @@ void Detector_Sum_Spectra_Source<T_real>::cb_load_spectra_data(size_t row, size_
 		return;
 	}
 
-    if(_spectra->size() < spectra->size())
+    if(_spectra->size() != spectra->size())
     {
-        _spectra->resize( spectra->size() );
+        // Spectra::add() is a no-op unless the sizes match exactly, so a detector with
+        // fewer channels than the preallocated 2048 accumulator contributed nothing at
+        // all and the first summed block came out as 2048 zeros. The old `< / resize()`
+        // also grew the buffer with uninitialized storage. Rebuild the accumulator the
+        // same way the emit path below does, so it is correctly sized and zeroed.
+        delete _spectra;
+        _spectra = new data_struct::Spectra<T_real>(spectra->size(), 0.0, 0.0, 0.0, 0.0);
     }
 
     _spectra->add(*spectra);

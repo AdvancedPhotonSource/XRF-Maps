@@ -128,12 +128,26 @@ void Integrated_Spectra_Source<T_real>::cb_load_spectra_data(size_t row, size_t 
         stream_block->spectra->add(*spectra);
         delete spectra;
 
-        if(col == width && row == height)
+        // No emit here. The gate used to be `col == width && row == height`, which never
+        // fired because every caller passes zero based coordinates, so col tops out at
+        // width-1 and the accumulated block was never pushed downstream. The flush now
+        // happens in on_dataset_complete(), which run() calls at the real end of the scan.
+    }
+}
+
+//-----------------------------------------------------------------------------
+
+template<typename T_real>
+void Integrated_Spectra_Source<T_real>::on_dataset_complete()
+{
+    if(this->_output_callback_func != nullptr)
+    {
+        for(auto& itr : _stream_block_list)
         {
-            this->_output_callback_func(stream_block);
-            _stream_block_list.erase(detector_num);
+            this->_output_callback_func(itr.second);
         }
     }
+    _stream_block_list.clear();
 }
 
 //-----------------------------------------------------------------------------

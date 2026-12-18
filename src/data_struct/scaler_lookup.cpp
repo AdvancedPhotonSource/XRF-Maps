@@ -115,22 +115,17 @@ void Scaler_Lookup::add_beamline_scaler(const std::string& beamline, const std::
 
 void Scaler_Lookup::add_override_beamline_scaler(const std::string& beamline, const std::string& scaler_label, const std::string& scaler_pv, bool is_time_normalized)
 {
-    if (is_time_normalized)
-    {
-		for(auto itr: _beamline_map[beamline].time_normalized_scaler_pv_label_map)
-		{
-			_beamline_map[beamline].time_normalized_scaler_pv_label_map.erase(scaler_label);
-		}
-		_beamline_map[beamline].time_normalized_scaler_pv_label_map[scaler_pv] = scaler_label;
-    }
-    else
-    {
-		for(auto itr: _beamline_map[beamline].time_normalized_scaler_pv_label_map)
-		{
-			_beamline_map[beamline].scaler_pv_label_map.erase(scaler_label);
-		}
-		_beamline_map[beamline].scaler_pv_label_map[scaler_pv] = scaler_label;	
-    }
+    // Both maps are keyed by PV, not by label, so dropping the label's previous PV means
+    // erasing by *value*. The old code erased by key using the label (which is never a
+    // key, so it matched nothing), and the non-time-normalized branch additionally walked
+    // time_normalized_scaler_pv_label_map while erasing from scaler_pv_label_map. The net
+    // effect was that this behaved exactly like add_beamline_scaler and the superseded PV
+    // kept resolving to the overridden label.
+    auto& beamline_entry = _beamline_map[beamline];
+    auto& pv_label_map = is_time_normalized ? beamline_entry.time_normalized_scaler_pv_label_map
+                                            : beamline_entry.scaler_pv_label_map;
+    std::erase_if(pv_label_map, [&scaler_label](const auto& item) { return item.second == scaler_label; });
+    pv_label_map[scaler_pv] = scaler_label;
 }
 
 // ----------------------------------------------------------------------------

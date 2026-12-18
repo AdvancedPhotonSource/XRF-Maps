@@ -103,6 +103,13 @@ public:
 
     void set_init_fitting_routines(bool val) {_init_fitting_routines = val;}
 
+    /// Called by run() once a dataset's spectra have all been handed to the callback and
+    /// before the end-of-dataset sentinel is emitted. Subclasses that accumulate across a
+    /// whole scan override this to flush what they are holding. Deriving the end of a scan
+    /// from the (row, col) of the last pixel is not reliable: callers pass zero based
+    /// coordinates, so col never reaches width.
+    virtual void on_dataset_complete() {}
+
 protected:
 
     virtual bool _load_spectra_volume_with_callback(std::string dataset_directory,

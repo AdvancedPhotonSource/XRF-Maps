@@ -116,7 +116,11 @@ namespace io
             _hdf_emd_files.clear();
 
             std::replace(dataset_dir.begin(), dataset_dir.end(), '/', DIR_END_CHAR);
-            if (dataset_dir[dataset_dir.length() - 1] != DIR_END_CHAR)
+            // Check for empty first: dataset_dir.length() - 1 wraps on an empty string and
+            // indexing it is out of bounds. AddressSanitizer reports this as a genuine
+            // stack-buffer-overflow read; it only looked harmless because libc++'s short
+            // string optimization kept the read inside the std::string object.
+            if (dataset_dir.empty() || dataset_dir[dataset_dir.length() - 1] != DIR_END_CHAR)
             {
                 dataset_dir += DIR_END_CHAR;
             }
@@ -167,7 +171,13 @@ namespace io
                     {
                         std::string fname(ent->d_name);
                         // check if extension is .mda
-                        if (fname.size() > 4)
+                        // The > 4 guard is the pre-existing minimum-name-length rule and
+                        // is kept as is. The second condition is the bug fix:
+                        // fname.size() - search_str_size is size_t arithmetic, so a search
+                        // string longer than the name wrapped to SIZE_MAX - which is also
+                        // npos, the value rfind returns on no match - and a non-matching
+                        // file compared equal and was reported as a hit.
+                        if (fname.size() > 4 && fname.size() >= search_str_size)
                         {
                             if (fname.rfind(search_str) == fname.size() - search_str_size)
                             {
@@ -207,6 +217,11 @@ namespace io
                         for (auto& itr : search_strs)
                         {
                             size_t search_str_size = itr.length();
+                            // Same size_t underflow guard as find_all_dataset_files_by_ext.
+                            if (fname.size() < search_str_size)
+                            {
+                                continue;
+                            }
                             if (fname.rfind(itr) == fname.size() - search_str_size)
                             {
                                 out_dataset_files.push_back(fname);
@@ -339,7 +354,11 @@ namespace io
             for (const auto& itr : *dataset_files)
             {
                 //check if file ends with .mda
-                if (itr.compare(itr.length() - ending.length(), ending.length(), ending) == 0)
+                // Length check first: itr.length() - ending.length() underflows on a name
+                // shorter than ".mda", and string::compare then throws std::out_of_range
+                // straight out of this function.
+                if (itr.length() >= ending.length()
+                    && itr.compare(itr.length() - ending.length(), ending.length(), ending) == 0)
                 {
                     std::string full_path = dataset_directory + DIR_END_CHAR + "mda" + DIR_END_CHAR + itr;
                     long fsize = file::mda_get_multiplied_dims(full_path);

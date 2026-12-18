@@ -130,8 +130,11 @@ DLL_EXPORT bool load_integrated_spectra(std::string path, data_struct::Spectra<T
                     }
                     if(ivalue > 0)
                     {
-                        spectra.resize(ivalue);
-                        spectra.Zero(ivalue);
+                        // setZero, not resize + the discarded Zero() expression that used
+                        // to follow it: resize() leaves the new storage uninitialized, so
+                        // a file declaring more channels than it actually lists left
+                        // garbage in the tail.
+                        spectra.setZero(ivalue);
                         channels_declared = true;
                     }
                     else
@@ -339,6 +342,13 @@ DLL_EXPORT bool load_integrated_spectra(std::string path, data_struct::Spectra<T
 template<typename T_real>
 DLL_EXPORT bool save_integrated_spectra(std::string path, const data_struct::Spectra<T_real>* const spectra, const std::unordered_map<std::string, T_real>& pv_map)
 {
+    // Check before opening: constructing the ofstream truncates an existing file, so
+    // bailing out further down used to leave an empty file behind.
+    if (spectra == nullptr)
+    {
+        return false;
+    }
+
     std::ofstream paramFileStream(path);
 
     T_real sr_current = 0.0;
@@ -381,10 +391,6 @@ DLL_EXPORT bool save_integrated_spectra(std::string path, const data_struct::Spe
 
     logI << "Saving:  " << path << "\n";
 
-    if (spectra == nullptr)
-    {
-        return false;
-    }
     if (paramFileStream.is_open())
     {
 

@@ -275,6 +275,9 @@ public:
 
     void initialize_scaler_map_with_dims(const std::string& name_, size_t rows, size_t cols, bool time, const std::string& units)
     {
+        // Deliberately first-one-wins: an existing entry keeps its dimensions, unit and
+        // time_normalized flag. Callers that then write every pixel of a volume must make
+        // sure the dimensions match first (see Spectra_Volume::generate_scaler_maps).
         scaler_maps.try_emplace(name_, std::make_shared<Scaler_Map<T_real>>(name_, rows, cols, time, units));
     }
 

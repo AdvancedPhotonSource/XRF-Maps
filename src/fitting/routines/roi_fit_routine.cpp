@@ -81,6 +81,18 @@ optimizers::OPTIMIZER_OUTCOME ROI_Fit_Routine<T_real>::fit_spectra(const models:
     Fit_Parameters<T_real> fitp = model.fit_parameters();
     unsigned int n_mca_channels = spectra->size();
 
+    // The clamps below compute n_mca_channels - 2 in unsigned arithmetic. For a spectra
+    // of 0 or 1 channels that wraps to ~4.29e9 and is then handed to segment() as a
+    // length, reading far out of bounds. There is no ROI to integrate that small.
+    if (n_mca_channels < 2)
+    {
+        for (const auto& e_itr : *elements_to_fit)
+        {
+            out_counts[e_itr.first] = (T_real)0.0;
+        }
+        return optimizers::OPTIMIZER_OUTCOME::STOPPED;
+    }
+
     T_real energy_offset = fitp.value(STR_ENERGY_OFFSET);
     T_real energy_slope = fitp.value(STR_ENERGY_SLOPE);
     for(const auto& e_itr : *elements_to_fit)
@@ -100,7 +112,7 @@ optimizers::OPTIMIZER_OUTCOME ROI_Fit_Routine<T_real>::fit_spectra(const models:
             }
             if (left_roi > right_roi)
             {
-                left_roi = right_roi - 1;
+                left_roi = (right_roi > 0) ? right_roi - 1 : 0;
             }
 
             size_t spec_size = (right_roi - left_roi) + 1;
@@ -119,7 +131,7 @@ optimizers::OPTIMIZER_OUTCOME ROI_Fit_Routine<T_real>::fit_spectra(const models:
                     }
                     if (left_roi > right_roi)
                     {
-                        left_roi = right_roi - 1;
+                        left_roi = (right_roi > 0) ? right_roi - 1 : 0;
                     }
 
                     size_t spec_size1 = (right_roi - left_roi) + 1;
