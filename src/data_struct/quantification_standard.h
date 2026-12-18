@@ -57,6 +57,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "data_struct/element_info.h"
 #include "data_struct/element_quant.h"
+#include "data_struct/scan_info.h"
 #include "fitting/optimizers/optimizer.h"
 
 namespace data_struct
@@ -189,6 +190,11 @@ public:
     T_real US_FM;
 
     T_real DS_IC;
+
+    // Amplifier sensitivities of the standard's own scan. A standard can be
+    // collected at a different amplifier gain than the sample, so these are kept
+    // per standard rather than taken from the detector's override dict.
+    Amp_Sensitivity<T_real> amp_sens;
 
     bool disable_Ka_for_quantification;
 

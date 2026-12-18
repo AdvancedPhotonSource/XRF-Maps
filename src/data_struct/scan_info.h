@@ -131,6 +131,45 @@ TEMPLATE_STRUCT_DLL_EXPORT Scan_Meta_Info<double>;
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
 /**
+ * @brief Up/downstream amplifier sensitivities belonging to one scan.
+ *
+ * Values are already translated out of the EPICS mbbo representation: us_num is
+ * the real sensitivity (e.g. 200) and us_unit the unit string (e.g. "nA/V").
+ * A negative num, or an empty unit, means "not known for this scan".
+ */
+template<typename T_real>
+struct DLL_EXPORT Amp_Sensitivity
+{
+    Amp_Sensitivity()
+    {
+        clear();
+    }
+
+    void clear()
+    {
+        us_num = (T_real)-1.0;
+        us_unit = "";
+        ds_num = (T_real)-1.0;
+        ds_unit = "";
+    }
+
+    bool has_us_num() const { return us_num >= (T_real)0.0; }
+    bool has_ds_num() const { return ds_num >= (T_real)0.0; }
+    bool has_us_unit() const { return us_unit.length() > 0; }
+    bool has_ds_unit() const { return ds_unit.length() > 0; }
+
+    T_real us_num;
+    std::string us_unit;
+    T_real ds_num;
+    std::string ds_unit;
+};
+
+TEMPLATE_STRUCT_DLL_EXPORT Amp_Sensitivity<float>;
+TEMPLATE_STRUCT_DLL_EXPORT Amp_Sensitivity<double>;
+
+//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
+/**
  * @brief The Params_Override struct
  */
 template<typename T_real>
@@ -142,23 +181,8 @@ public:
     Scan_Info()
     {
         has_netcdf = false;
-        clear_amp_sens();
     }
 
-    // Amplifier sensitivities recovered from the scan's extra_pvs, already
-    // translated from EPICS mbbo menu indexes into real values / unit strings.
-    // us_amp_sens_num < 0 means "not present in this scan's extra_pvs".
-    void clear_amp_sens()
-    {
-        us_amp_sens_num = (T_real)-1.0;
-        us_amp_sens_unit = "";
-        ds_amp_sens_num = (T_real)-1.0;
-        ds_amp_sens_unit = "";
-    }
-
-    bool has_us_amp_sens_num() const { return us_amp_sens_num >= (T_real)0.0; }
-    bool has_ds_amp_sens_num() const { return ds_amp_sens_num >= (T_real)0.0; }
-    
     ~Scan_Info()
     {
     }
@@ -187,11 +211,8 @@ public:
     std::vector<Extra_PV> extra_pvs;
     bool has_netcdf;
 
-    // Amplifier sensitivities found in extra_pvs via Scaler_Lookup. See clear_amp_sens().
-    T_real us_amp_sens_num;
-    std::string us_amp_sens_unit;
-    T_real ds_amp_sens_num;
-    std::string ds_amp_sens_unit;
+    // Amplifier sensitivities recovered from extra_pvs via Scaler_Lookup.
+    Amp_Sensitivity<T_real> amp_sens;
 };
 
 TEMPLATE_CLASS_DLL_EXPORT Scan_Info<float>;

@@ -1712,7 +1712,7 @@ template<typename T_real>
 void MDA_IO<T_real>::_load_extra_pvs_vector()
 {
     std::map<std::string, std::string> name_hash;
-    _scan_info.clear_amp_sens();
+    _scan_info.amp_sens.clear();
     if (_mda_file == nullptr)
     {
         return;
@@ -1820,11 +1820,11 @@ void MDA_IO<T_real>::_load_extra_pvs_vector()
                     }
                     else if (label == STR_US_AMP_NUM_UPPR)
                     {
-                        _scan_info.us_amp_sens_num = sens;
+                        _scan_info.amp_sens.us_num = sens;
                     }
                     else
                     {
-                        _scan_info.ds_amp_sens_num = sens;
+                        _scan_info.amp_sens.ds_num = sens;
                     }
                 }
                 else if (label == STR_US_AMP_UNIT_UPPR || label == STR_DS_AMP_UNIT_UPPR)
@@ -1839,11 +1839,11 @@ void MDA_IO<T_real>::_load_extra_pvs_vector()
                     }
                     else if (label == STR_US_AMP_UNIT_UPPR)
                     {
-                        _scan_info.us_amp_sens_unit = unit;
+                        _scan_info.amp_sens.us_unit = unit;
                     }
                     else
                     {
-                        _scan_info.ds_amp_sens_unit = unit;
+                        _scan_info.amp_sens.ds_unit = unit;
                     }
                 }
 

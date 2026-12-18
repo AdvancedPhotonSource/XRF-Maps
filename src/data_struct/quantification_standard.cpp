@@ -115,6 +115,7 @@ void Quantification_Standard<T_real>::init_defaults()
     US_IC = 0.0;
     US_FM = 0.0;
     DS_IC = 0.0;
+    amp_sens.clear();
     disable_Ka_for_quantification = false;
     disable_La_for_quantification = false;
 }
