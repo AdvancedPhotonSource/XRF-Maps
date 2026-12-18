@@ -317,7 +317,7 @@ void Detector<T_real>::generate_avg_quantification_scalers()
     }
     if (avg_US_IC == 0.0 || us_cnt == 0.)
     {
-        logW << "US_IC is 0. Probably couldn't find it in the dataset. Setting it to 1. Quantification will be incorrect.\n";
+        logE << "US_IC is 0. Probably couldn't find it in the dataset. Setting it to 1. Quantification will be incorrect.\n";
         avg_US_IC = 1.0;
     }
     else
@@ -335,7 +335,7 @@ void Detector<T_real>::generate_avg_quantification_scalers()
     }
     if (avg_DS_IC == 0.0 || ds_cnt == 0.)
     {
-        logW << "DS_IC is 0. Probably couldn't find it in the dataset. Setting it to 1. Quantification will be incorrect.\n";
+        logE << "DS_IC is 0. Probably couldn't find it in the dataset. Setting it to 1. Quantification will be incorrect.\n";
         avg_DS_IC = 1.0;
     }
     else
