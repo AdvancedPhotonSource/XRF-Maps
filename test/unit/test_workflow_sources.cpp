@@ -411,7 +411,7 @@ TEST(IntegratedSpectraSource, AccumulatesWithoutEmittingWhileAScanIsInProgress)
     EXPECT_EQ(collector.size(), 0u);
 }
 
-TEST(IntegratedSpectraSource, EmitsTheRunningSumOnceColAndRowReachWidthAndHeight)
+TEST(IntegratedSpectraSource, EmitsTheRunningSumWhenTheDatasetCompletes)
 {
     AnalysisJob job;
     job.theta = 7.25f;
@@ -423,15 +423,18 @@ TEST(IntegratedSpectraSource, EmitsTheRunningSumOnceColAndRowReachWidthAndHeight
     source.set_init_fitting_routines(false);
     source.connect(&sink);
 
-    constexpr size_t kHeight = 2;
+    constexpr size_t kHeight = 1;
     constexpr size_t kWidth = 3;
-    // First call creates the accumulator, the next two add to it.
+    // First call creates the accumulator, the next two add to it. All three use
+    // the zero-based coordinates every real loader passes.
     source.cb_load_spectra_data(0, 0, kHeight, kWidth, 0, make_spectra(1.0f, 4), nullptr);
     source.cb_load_spectra_data(0, 1, kHeight, kWidth, 0, make_spectra(1.0f, 4), nullptr);
+    source.cb_load_spectra_data(0, 2, kHeight, kWidth, 0, make_spectra(1.0f, 4), nullptr);
     ASSERT_EQ(collector.size(), 0u);
 
-    // The emit gate is col == width && row == height.
-    source.cb_load_spectra_data(kHeight, kWidth, kHeight, kWidth, 0, make_spectra(1.0f, 4), nullptr);
+    // run() calls this once a dataset's spectra have all been handed over; it is
+    // the only thing that flushes the accumulator.
+    source.on_dataset_complete();
 
     ASSERT_EQ(collector.size(), 1u);
     BlockPtr block = collector.at(0);
@@ -462,15 +465,20 @@ TEST(IntegratedSpectraSource, KeepsOneAccumulatorPerDetector)
     constexpr size_t kWidth = 2;
     source.cb_load_spectra_data(0, 0, kHeight, kWidth, 0, make_spectra(1.0f, 4), nullptr);
     source.cb_load_spectra_data(0, 0, kHeight, kWidth, 1, make_spectra(100.0f, 4), nullptr);
-    source.cb_load_spectra_data(kHeight, kWidth, kHeight, kWidth, 0, make_spectra(1.0f, 4), nullptr);
-    source.cb_load_spectra_data(kHeight, kWidth, kHeight, kWidth, 1, make_spectra(100.0f, 4),
-                                nullptr);
+    source.cb_load_spectra_data(0, 1, kHeight, kWidth, 0, make_spectra(1.0f, 4), nullptr);
+    source.cb_load_spectra_data(0, 1, kHeight, kWidth, 1, make_spectra(100.0f, 4), nullptr);
+    ASSERT_EQ(collector.size(), 0u);
 
+    source.on_dataset_complete();
+
+    // One block per detector, in detector order (the accumulator is a std::map).
     ASSERT_EQ(collector.size(), 2u);
     EXPECT_EQ(collector.at(0)->detector_number(), 0);
     EXPECT_FLOAT_EQ((*collector.at(0)->spectra)[0], 2.0f);
+    EXPECT_FLOAT_EQ((*collector.at(0)->spectra)[2], 6.0f);
     EXPECT_EQ(collector.at(1)->detector_number(), 1);
     EXPECT_FLOAT_EQ((*collector.at(1)->spectra)[0], 200.0f);
+    EXPECT_FLOAT_EQ((*collector.at(1)->spectra)[2], 204.0f);
 }
 
 TEST(IntegratedSpectraSource, DropsTheAccumulatorAfterItIsEmitted)
@@ -485,15 +493,22 @@ TEST(IntegratedSpectraSource, DropsTheAccumulatorAfterItIsEmitted)
     source.connect(&sink);
 
     constexpr size_t kHeight = 1;
-    constexpr size_t kWidth = 1;
+    constexpr size_t kWidth = 2;
     source.cb_load_spectra_data(0, 0, kHeight, kWidth, 0, make_spectra(5.0f, 4), nullptr);
-    source.cb_load_spectra_data(kHeight, kWidth, kHeight, kWidth, 0, make_spectra(5.0f, 4), nullptr);
+    source.cb_load_spectra_data(0, 1, kHeight, kWidth, 0, make_spectra(5.0f, 4), nullptr);
+    source.on_dataset_complete();
     ASSERT_EQ(collector.size(), 1u);
     EXPECT_FLOAT_EQ((*collector.at(0)->spectra)[0], 10.0f);
 
-    // A second scan must start from a fresh accumulator, not keep adding.
+    // on_dataset_complete() clears the accumulator, so a second call with no new
+    // pixels in between has nothing left to emit.
+    source.on_dataset_complete();
+    EXPECT_EQ(collector.size(), 1u);
+
+    // A second dataset must start from a fresh accumulator, not keep adding.
     source.cb_load_spectra_data(0, 0, kHeight, kWidth, 0, make_spectra(5.0f, 4), nullptr);
-    source.cb_load_spectra_data(kHeight, kWidth, kHeight, kWidth, 0, make_spectra(5.0f, 4), nullptr);
+    source.cb_load_spectra_data(0, 1, kHeight, kWidth, 0, make_spectra(5.0f, 4), nullptr);
+    source.on_dataset_complete();
     ASSERT_EQ(collector.size(), 2u);
     EXPECT_FLOAT_EQ((*collector.at(1)->spectra)[0], 10.0f);
 }
@@ -520,28 +535,32 @@ TEST(IntegratedSpectraSource, StoresNothingWhileNoOutputCallbackIsConnected)
     source.set_init_fitting_routines(false);
 
     // Dropped on the floor (and freed) rather than accumulated.
-    EXPECT_NO_THROW(source.cb_load_spectra_data(0, 0, 1, 1, 0, make_spectra(5.0f, 4), nullptr));
+    EXPECT_NO_THROW(source.cb_load_spectra_data(0, 0, 1, 2, 0, make_spectra(5.0f, 4), nullptr));
+    // Nothing was stored, so completing the dataset has nothing to flush and
+    // must not reach for a callback that does not exist.
+    EXPECT_NO_THROW(source.on_dataset_complete());
 
     Block_Collector collector;
     Sink<BlockPtr> sink;
     sink.set_function(collector.callback());
     source.connect(&sink);
 
-    source.cb_load_spectra_data(0, 0, 1, 1, 0, make_spectra(5.0f, 4), nullptr);
-    source.cb_load_spectra_data(1, 1, 1, 1, 0, make_spectra(5.0f, 4), nullptr);
+    source.cb_load_spectra_data(0, 0, 1, 2, 0, make_spectra(5.0f, 4), nullptr);
+    source.cb_load_spectra_data(0, 1, 1, 2, 0, make_spectra(5.0f, 4), nullptr);
+    source.on_dataset_complete();
 
     ASSERT_EQ(collector.size(), 1u);
     // 10, not 15: the first call before connect() was discarded.
     EXPECT_FLOAT_EQ((*collector.at(0)->spectra)[0], 10.0f);
 }
 
-// Characterisation of a real defect: the emit gate is `col == width && row ==
+// This used to pin a real defect: the emit gate was `col == width && row ==
 // height`, but every caller (NetCDF_IO, MDA_IO, HDF5_IO) passes zero-based
-// row/col, so col tops out at width-1 and row at height-1. The gate therefore
-// never fires on a real scan: the integrated block is never emitted and the
-// accumulator is only freed when the source is destroyed. Delete this test when
-// the gate is fixed; the DISABLED test below is what should pass instead.
-TEST(IntegratedSpectraSource, EmitsNothingForACompleteZeroBasedScan)
+// row/col, so col topped out at width-1 and the integrated block was never
+// emitted at all. The gate is gone and emission now happens in
+// on_dataset_complete(); walking the pixels still emits nothing by itself,
+// which is what this test checks.
+TEST(IntegratedSpectraSource, EmitsNothingUntilTheDatasetIsMarkedComplete)
 {
     AnalysisJob job;
     Block_Collector collector;
@@ -563,15 +582,15 @@ TEST(IntegratedSpectraSource, EmitsNothingForACompleteZeroBasedScan)
         }
     }
 
-    EXPECT_EQ(collector.size(), 0u)
-        << "the emit gate started firing on zero-based coordinates; remove this test";
+    EXPECT_EQ(collector.size(), 0u) << "only on_dataset_complete() may emit";
 }
 
-// BUG (src/workflow/xrf/integrated_spectra_source.cpp:131): the end-of-scan
-// test should be `col == width - 1 && row == height - 1` (or an explicit
-// end-of-dataset block). As written, --optimize-fit-override-params style runs
-// that rely on Integrated_Spectra_Source never receive the integrated spectrum.
-TEST(IntegratedSpectraSource, DISABLED_EmitsTheIntegratedBlockAtTheEndOfAZeroBasedScan)
+// The feature the dead gate was meant to provide: a whole zero-based scan is
+// integrated into one block, and --optimize-fit-override-params style runs that
+// rely on Integrated_Spectra_Source do receive it. Spectra_File_Source::run()
+// calls on_dataset_complete() after a dataset's spectra are loaded and just
+// before it emits the end-of-dataset sentinel block.
+TEST(IntegratedSpectraSource, EmitsTheIntegratedBlockAtTheEndOfAZeroBasedScan)
 {
     AnalysisJob job;
     Block_Collector collector;
@@ -592,9 +611,31 @@ TEST(IntegratedSpectraSource, DISABLED_EmitsTheIntegratedBlockAtTheEndOfAZeroBas
                                         nullptr);
         }
     }
+
+    source.on_dataset_complete();
 
     ASSERT_EQ(collector.size(), 1u);
     EXPECT_FLOAT_EQ((*collector.at(0)->spectra)[0], 6.0f);
+    EXPECT_FLOAT_EQ((*collector.at(0)->spectra)[1], 12.0f);
+    EXPECT_FLOAT_EQ((*collector.at(0)->spectra)[2], 18.0f);
+}
+
+// The base class hook is a no-op: a plain Spectra_File_Source accumulates
+// nothing, so completing a dataset emits nothing.
+TEST(SpectraFileSource, OnDatasetCompleteIsANoOpOnTheBaseSource)
+{
+    Block_Collector collector;
+    Sink<BlockPtr> sink;
+    sink.set_function(collector.callback());
+
+    Spectra_File_Source<Real> source;
+    source.connect(&sink);
+
+    source.cb_load_spectra_data(0, 0, 1, 1, 0, make_spectra(1.0f, 4), nullptr);
+    ASSERT_EQ(collector.size(), 1u);
+
+    EXPECT_NO_THROW(source.on_dataset_complete());
+    EXPECT_EQ(collector.size(), 1u);
 }
 
 // ============================================================================
@@ -742,13 +783,14 @@ TEST(DetectorSumSpectraSource, DoesNotEmitWithoutAnOutputCallback)
     SUCCEED();
 }
 
-// BUG (src/workflow/xrf/detector_sum_spectra_source.cpp:122-127): the
-// accumulator is preallocated at 2048 channels and is only ever grown, never
-// shrunk, while Spectra::add() silently does nothing unless the sizes match
-// exactly. A detector delivering fewer than 2048 channels therefore produces a
-// first summed block of 2048 zeros (later pixels recover, because the
-// accumulator is reallocated at the incoming size on emit).
-TEST(DetectorSumSpectraSource, DISABLED_SumsSpectraSmallerThanThePreallocatedAccumulator)
+// The accumulator used to be preallocated at 2048 channels and only ever grown,
+// never shrunk, while Spectra::add() silently does nothing unless the sizes
+// match exactly. A detector delivering fewer than 2048 channels therefore used
+// to produce a first summed block of 2048 zeros (later pixels recovered,
+// because the accumulator was reallocated at the incoming size on emit).
+// cb_load_spectra_data() now reallocates whenever the sizes differ at all, the
+// same way the emit path does, so the very first pixel sums correctly.
+TEST(DetectorSumSpectraSource, SumsSpectraSmallerThanThePreallocatedAccumulator)
 {
     Block_Collector collector;
     Sink<BlockPtr> sink;
@@ -766,16 +808,14 @@ TEST(DetectorSumSpectraSource, DISABLED_SumsSpectraSmallerThanThePreallocatedAcc
     EXPECT_FLOAT_EQ((*collector.at(0)->spectra)[0], 4.0f);
 }
 
-// Spectra longer than the preallocated 2048 channels do grow the accumulator,
-// so the summed block comes out at the right length.
+// Spectra longer than the preallocated 2048 channels also reallocate the
+// accumulator, so the summed block comes out at the right length.
 //
-// LATENT HAZARD (src/workflow/xrf/detector_sum_spectra_source.cpp:124): the
-// growth uses Eigen's resize(), which neither preserves nor zeroes the buffer
-// when the size changes, so the first sum of an oversized spectrum is built on
-// top of uninitialised memory. It is not asserted here because the result is
-// not reproducible - a fresh allocation is usually zero-filled by the OS, which
-// is exactly why this hides in production. A setZero() after the resize would
-// make it deterministic.
+// The growth used to go through Eigen's resize(), which neither preserves nor
+// zeroes the buffer when the size changes, so the first sum of an oversized
+// spectrum was built on top of uninitialised memory and could not be asserted
+// here. The accumulator is now rebuilt with `new Spectra(size, 0,0,0,0)`, whose
+// constructor zeroes it, so the first pixel is deterministic too.
 TEST(DetectorSumSpectraSource, GrowsTheAccumulatorForSpectraLongerThan2048Channels)
 {
     Block_Collector collector;
@@ -791,6 +831,8 @@ TEST(DetectorSumSpectraSource, GrowsTheAccumulatorForSpectraLongerThan2048Channe
 
     ASSERT_EQ(collector.size(), 1u);
     EXPECT_EQ(collector.at(0)->spectra->size(), 4096);
+    EXPECT_FLOAT_EQ((*collector.at(0)->spectra)[0], 4.0f);
+    EXPECT_FLOAT_EQ((*collector.at(0)->spectra)[3000], 0.0f);
 
     // The second pixel reuses an accumulator that was allocated at the right
     // size and zeroed by the Spectra constructor, so its sum is well defined.

@@ -540,14 +540,35 @@ TEST(FillGenUserData, NonFiniteBackgroundIsSanitisedToZero)
     EXPECT_DOUBLE_EQ(ud.spectra_background[0], 1.0);
 }
 
-// fill_user_data() treats a null background as "compute a SNIP background", but
-// fill_gen_user_data() dereferences the pointer unconditionally
-// (src/fitting/optimizers/optimizer.h: `ud.spectra_background = *background;`).
-// Passing nullptr there is an immediate crash rather than the documented
-// fallback. Disabled because the test would segfault, not fail.
-TEST(FillGenUserData, DISABLED_NullBackgroundDereferencesInsteadOfFallingBack)
+// fill_user_data() treats a null background as "no background supplied", but
+// fill_gen_user_data() used to dereference the pointer unconditionally
+// (src/fitting/optimizers/optimizer.h: `ud.spectra_background = *background;`),
+// so passing nullptr there was an immediate crash rather than the documented
+// fallback - this test used to segfault instead of failing. It now checks
+// `background != nullptr` and falls back to a zero background of the energy
+// range's length, matching its sibling.
+TEST(FillGenUserData, NullBackgroundFallsBackToZeros)
 {
-    FAIL() << "fill_gen_user_data() has no null background guard, unlike fill_user_data()";
+    Gaussian_Model<double> model;
+    Fit_Parameters<double> fp = model.fit_parameters();
+    Spectra<double> spectra = ramp_spectra(20);
+
+    Gen_Func_Def<double> func = [](const Base_Model<double>&,
+                                   const Fit_Parameters<double>* const,
+                                   const Range* const, Spectra<double>*) {};
+
+    const ArrayTr<double>* no_background = nullptr;
+    Gen_User_Data<double> ud;
+    ASSERT_NO_FATAL_FAILURE(
+        fill_gen_user_data(ud, &fp, model, &spectra, Range(4, 13), no_background, func, false));
+
+    // Range(4, 13) counts 10 channels, and every one of them is zero.
+    ASSERT_EQ(ud.spectra_background.size(), 10);
+    EXPECT_DOUBLE_EQ(ud.spectra_background.maxCoeff(), 0.0);
+    EXPECT_DOUBLE_EQ(ud.spectra_background.minCoeff(), 0.0);
+    // The rest of the fill is unaffected by the missing background.
+    EXPECT_EQ(ud.spectra.size(), 10);
+    EXPECT_EQ(ud.spectra_model.size(), 10);
 }
 
 // ============================================================

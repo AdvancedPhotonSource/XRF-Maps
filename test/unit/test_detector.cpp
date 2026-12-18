@@ -873,12 +873,12 @@ TEST_F(DetectorQuantTest, UnknownScalerIsASilentNoOp)
                      0.0);
 }
 
-// Documents an unguarded lookup: update_element_quants() checks that the element
-// NAME is in standard->element_counts, but reaches the routine with .at(routine)
-// without checking it is there at all. A standard that was never fitted with the
-// requested routine therefore throws out of the middle of quantification.
-// detector.cpp:170
-TEST_F(DetectorQuantTest, DISABLED_StandardMissingTheRoutineMustNotThrow)
+// update_element_quants() used to check only that the element NAME was in
+// standard->element_counts and then reach the routine with .at(routine) without
+// checking it was there at all, so a standard that was never fitted with the
+// requested routine threw std::out_of_range out of the middle of quantification.
+// It now skips such a standard instead.  detector.cpp:170
+TEST_F(DetectorQuantTest, StandardMissingTheRoutineIsSkippedInsteadOfThrowing)
 {
     Detector<double> d(0);
     Quantification_Model<double> qm;
@@ -887,18 +887,34 @@ TEST_F(DetectorQuantTest, DISABLED_StandardMissingTheRoutineMustNotThrow)
 
     EXPECT_NO_THROW(
         d.update_element_quants(Fitting_Routines::ROI, STR_US_IC, &standard, &qm, 3.0));
+
+    // skipped, not silently contributing: the weighted element keeps its zero ratio
+    const auto& k = d.fitting_quant_map.at(Fitting_Routines::ROI)
+                        .quant_scaler_map.at(STR_US_IC)
+                        .curve_quant_map.at(Electron_Shell::K_SHELL);
+    EXPECT_DOUBLE_EQ(k[25].e_cal_ratio, 0.0);
+    // the rest of the pass still ran, so the model initialised every entry
+    EXPECT_EQ(k[25].Z, 26);
+    EXPECT_FALSE(k[25].name.empty());
 }
 
-TEST_F(DetectorQuantTest, StandardMissingTheRoutineCurrentlyThrows)
+TEST_F(DetectorQuantTest, StandardWithADifferentRoutineOnlyIsSkipped)
 {
-    // Pins today's behaviour so the fix above is a visible change.
+    // Same guard, reached through a standard that does carry counts - just not for
+    // the routine being quantified.
     Detector<double> d(0);
     Quantification_Model<double> qm;
     Quantification_Standard<double> standard;
     d.append_element(Fitting_Routines::ROI, STR_US_IC, "Fe", 2.0);
+    standard.element_counts[Fitting_Routines::NNLS]["Fe"] = 4.0;
 
-    EXPECT_THROW(d.update_element_quants(Fitting_Routines::ROI, STR_US_IC, &standard, &qm, 3.0),
-                 std::out_of_range);
+    EXPECT_NO_THROW(
+        d.update_element_quants(Fitting_Routines::ROI, STR_US_IC, &standard, &qm, 3.0));
+
+    EXPECT_DOUBLE_EQ(d.fitting_quant_map.at(Fitting_Routines::ROI)
+                         .quant_scaler_map.at(STR_US_IC)
+                         .curve_quant_map.at(Electron_Shell::K_SHELL)[25].e_cal_ratio,
+                     0.0);
 }
 
 TEST(DetectorAvgElementQuants, DividesByTheCountOnEveryShell)
@@ -983,26 +999,72 @@ TEST(DetectorAvgElementQuants, UnknownRoutineOrScalerIsASilentNoOp)
     EXPECT_FALSE(d.fitting_quant_map.contains(Fitting_Routines::SVD));
 }
 
-// Documents an unchecked index: avg_element_quants() indexes the per element vector
-// with (Z - 1) straight from the caller's dictionary, with no range check. A Z of 0
-// indexes element -1 and a Z above the calibration curve size runs off the end, both
-// of which are out-of-bounds writes rather than a skipped entry.  detector.cpp:228
+// avg_element_quants() used to index the per element vector with (Z - 1) straight
+// from the caller's dictionary, with no range check: a Z of 0 indexed element -1 and
+// a Z above the calibration curve size ran off the end, both out-of-bounds *writes*
+// rather than a skipped entry. The index is now range checked and an out of range Z
+// is logged and skipped.  detector.cpp:228
 //
-// Kept DISABLED because running it performs that out-of-bounds write; it is here to
-// describe the defect and to be switched on once the index is range checked. (It can
-// also pass by luck today, since the stray write lands in unrelated heap memory.)
-TEST(DetectorAvgElementQuants, DISABLED_OutOfRangeZMustBeIgnored)
+// This test was kept DISABLED while the bug was live, because running it performed
+// the stray write itself. The write landed outside the vector, so no assertion here
+// can observe it directly (only a sanitizer can); what this test pins instead is
+// that the loop really is reached and that the range check rejects only the bad
+// entries - the in-range Z in the same dictionary is still divided, and no in-range
+// entry on any shell is disturbed.
+TEST(DetectorAvgElementQuants, OutOfRangeZIsIgnored)
 {
     Detector<double> d(0);
     d.append_element(Fitting_Routines::ROI, STR_US_IC, "Fe", 1.0);
     auto& k = d.fitting_quant_map.at(Fitting_Routines::ROI)
                   .quant_scaler_map.at(STR_US_IC)
                   .curve_quant_map.at(Electron_Shell::K_SHELL);
-    k[25].e_cal_ratio = 8.0;
+    k[25].e_cal_ratio = 8.0;    // Fe, the one entry that is legitimately divided
+    k.front().e_cal_ratio = 3.0;
+    k.back().e_cal_ratio = 7.0;
 
-    std::unordered_map<int, float> amt{{0, 2.0f}, {CALIBRATION_CURVE_SIZE + 5, 2.0f}};
+    std::unordered_map<int, float> amt{{0, 2.0f},
+                                       {-5, 2.0f},
+                                       {CALIBRATION_CURVE_SIZE + 1, 2.0f},
+                                       {CALIBRATION_CURVE_SIZE + 5, 2.0f},
+                                       {26, 2.0f}};
     EXPECT_NO_THROW(d.avg_element_quants(Fitting_Routines::ROI, STR_US_IC, amt));
-    EXPECT_DOUBLE_EQ(k[25].e_cal_ratio, 8.0);
+
+    // the in-range entry is still divided as before
+    EXPECT_DOUBLE_EQ(k[25].e_cal_ratio, 4.0);
+    // and the in-range neighbours of every rejected index are untouched
+    EXPECT_DOUBLE_EQ(k.front().e_cal_ratio, 3.0);   // Z 1, what Z 0 would have run before
+    EXPECT_DOUBLE_EQ(k.back().e_cal_ratio, 7.0);    // what the past-the-end writes bordered
+    EXPECT_DOUBLE_EQ(k[24].e_cal_ratio, 0.0);
+    EXPECT_DOUBLE_EQ(k[26].e_cal_ratio, 0.0);
+
+    // the guard is per shell, so the other two must be intact as well
+    for (const auto& shell : {Electron_Shell::L_SHELL, Electron_Shell::M_SHELL})
+    {
+        const auto& v = d.fitting_quant_map.at(Fitting_Routines::ROI)
+                            .quant_scaler_map.at(STR_US_IC)
+                            .curve_quant_map.at(shell);
+        EXPECT_DOUBLE_EQ(v.front().e_cal_ratio, 0.0);
+        EXPECT_DOUBLE_EQ(v.back().e_cal_ratio, 0.0);
+    }
+}
+
+TEST(DetectorAvgElementQuants, TheLastZOnTheCurveIsStillInRange)
+{
+    // The guard rejects Z > size, so the very last element on the calibration curve
+    // (index size - 1) must still be divided.
+    Detector<double> d(0);
+    d.append_element(Fitting_Routines::ROI, STR_US_IC, "Fe", 1.0);
+    auto& k = d.fitting_quant_map.at(Fitting_Routines::ROI)
+                  .quant_scaler_map.at(STR_US_IC)
+                  .curve_quant_map.at(Electron_Shell::K_SHELL);
+    k.front().e_cal_ratio = 6.0;
+    k.back().e_cal_ratio = 6.0;
+
+    std::unordered_map<int, float> amt{{1, 2.0f}, {CALIBRATION_CURVE_SIZE, 3.0f}};
+    d.avg_element_quants(Fitting_Routines::ROI, STR_US_IC, amt);
+
+    EXPECT_DOUBLE_EQ(k.front().e_cal_ratio, 3.0);
+    EXPECT_DOUBLE_EQ(k.back().e_cal_ratio, 2.0);
 }
 
 // ============================================================

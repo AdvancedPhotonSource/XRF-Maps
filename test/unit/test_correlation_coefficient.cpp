@@ -6,9 +6,10 @@
 //
 //   r = (n*Sxy - Sx*Sy) / sqrt( (n*Sxx - Sx^2) * (n*Syy - Sy^2) )
 //
-// It performs no input validation at all, so the tests below pin down both the
-// well-defined results and what actually happens on the degenerate inputs
-// (empty array, constant array, single sample) where the denominator is zero.
+// Its only input validation is a size check (mismatched lengths return NaN), so
+// the tests below pin down both the well-defined results and what actually
+// happens on the degenerate inputs (empty array, constant array, single sample)
+// where the denominator is zero.
 //
 // Build with BUILD_TESTS=ON:
 //   cmake --build . --target test_correlation_coefficient
@@ -284,22 +285,37 @@ TEST(CorrelationCoefficient, InfiniteInputDoesNotProduceFiniteResult)
 }
 
 // ============================================================
-// Documented gap: mismatched lengths
+// Mismatched lengths
 // ============================================================
 
-// find_coefficient() multiplies x_arr * y_arr element-wise with no size check.
-// Eigen only catches that with an assertion, and this project builds
-// RelWithDebInfo (NDEBUG defined, eigen_assert compiled out), so mismatched
-// lengths are silent undefined behaviour rather than a detectable error.
-// Enabling this test would read out of bounds, so it stays disabled and only
-// documents the missing guard.
-//
-// Suggested fix: return NaN (or a bool "ok" out-param) when
-// x_arr.size() != y_arr.size().
-TEST(CorrelationCoefficient, DISABLED_MismatchedLengthsAreUncheckedUndefinedBehavior)
+// REGRESSION (fixed in src/stats/correlation_coefficient.h): find_coefficient()
+// used to multiply x_arr * y_arr element-wise with no size check. Eigen only
+// catches that with an assertion, and this project builds RelWithDebInfo
+// (NDEBUG defined, eigen_assert compiled out), so mismatched lengths were
+// silent undefined behaviour rather than a detectable error. The function now
+// returns quiet_NaN() when the sizes differ, checked before any Eigen op.
+TEST(CorrelationCoefficient, MismatchedLengthsGiveNaN)
 {
     auto x = make<double>({1.0, 2.0, 3.0});
     auto y = make<double>({1.0, 2.0});
-    // Expected behaviour if a guard were added:
     EXPECT_TRUE(std::isnan(find_coefficient<double>(x, y)));
+    // ...and the other way round, so neither argument is privileged.
+    EXPECT_TRUE(std::isnan(find_coefficient<double>(y, x)));
+}
+
+TEST(CorrelationCoefficient, MismatchedLengthsGiveNaNFloat)
+{
+    auto x = make<float>({1.0, 2.0, 3.0, 4.0});
+    auto y = make<float>({1.0, 2.0});
+    EXPECT_TRUE(std::isnan(find_coefficient<float>(x, y)));
+    EXPECT_TRUE(std::isnan(find_coefficient<float>(y, x)));
+}
+
+TEST(CorrelationCoefficient, EmptyAgainstNonEmptyGivesNaN)
+{
+    // The guard fires before the n == 0 path, and both agree on NaN anyway.
+    CorrArray<double> empty(0);
+    auto y = make<double>({1.0, 2.0, 3.0});
+    EXPECT_TRUE(std::isnan(find_coefficient<double>(empty, y)));
+    EXPECT_TRUE(std::isnan(find_coefficient<double>(y, empty)));
 }

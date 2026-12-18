@@ -313,6 +313,11 @@ TEST_F(FitRoutineTest, BatchWalkerClearsPreviousResults)
 
 // ============================================================
 // ROI_Fit_Routine
+//
+// The explicit set_fit_separate_shells() calls below are kept because each test
+// states which mode it exercises, not because the flag needs initialising: it is
+// declared `bool _separate_shells = false;` and defaults to false (see
+// RoiSeparateShellsDefaultsToFalse).
 // ============================================================
 
 TEST_F(FitRoutineTest, RoiSumsTheExpectedChannelWindow)
@@ -471,22 +476,69 @@ TEST_F(FitRoutineTest, RoiSkipsNullElementEntries)
     EXPECT_FALSE(out.contains("Null"));
 }
 
-// ROI_Fit_Routine's constructor never initialises _separate_shells
-// (src/fitting/routines/roi_fit_routine.cpp:60, member declared at
-// src/fitting/routines/roi_fit_routine.h:86), so fit_spectra() reads an
-// indeterminate bool unless set_fit_separate_shells() is called first. Every
-// active test above calls it explicitly for that reason.
-TEST(RoiFitRoutine, DISABLED_SeparateShellsFlagIsUninitialisedAfterConstruction)
+// ROI_Fit_Routine's constructor used to leave _separate_shells uninitialised, so
+// fit_spectra() read an indeterminate bool unless set_fit_separate_shells() had
+// been called first. The member is now declared `bool _separate_shells = false;`
+// (src/fitting/routines/roi_fit_routine.h:88), so a freshly constructed routine
+// reports only the per-element keys. There is no getter, so assert it through
+// the behaviour the flag controls.
+TEST_F(FitRoutineTest, RoiSeparateShellsDefaultsToFalse)
 {
-    FAIL() << "ROI_Fit_Routine() leaves _separate_shells indeterminate";
+    ROI_Fit_Routine<double> roi;   // deliberately no set_fit_separate_shells()
+
+    std::unordered_map<std::string, double> out;
+    roi.fit_spectra(_model, &_spectra, &_elements, out);
+
+    EXPECT_EQ(out.size(), (size_t)2);
+    EXPECT_TRUE(out.contains("Fe"));
+    EXPECT_TRUE(out.contains("Ca"));
+    EXPECT_FALSE(out.contains("Fe_ka2"));
+    EXPECT_FALSE(out.contains("Ca_ka2"));
 }
 
-// n_mca_channels - 2 underflows for a spectrum shorter than two channels
-// (src/fitting/routines/roi_fit_routine.cpp:99 and :118), which then feeds a
-// huge length into Spectra::segment(). Disabled: it crashes rather than fails.
-TEST(RoiFitRoutine, DISABLED_ShortSpectraUnderflowTheRoiClamp)
+// n_mca_channels - 2 used to underflow for a spectrum shorter than two channels
+// (the two ROI clamp sites in src/fitting/routines/roi_fit_routine.cpp), which
+// then fed ~4.29e9 into Spectra::segment() and read far out of bounds - this
+// test used to crash rather than fail. fit_spectra() now returns early for
+// n_mca_channels < 2, writing 0.0 for every element and returning STOPPED, and
+// `left_roi = (right_roi > 0) ? right_roi - 1 : 0;` guards the other underflow.
+TEST_F(FitRoutineTest, RoiReturnsZeroCountsForSpectraShorterThanTwoChannels)
 {
-    FAIL() << "ROI clamp underflows for spectra with fewer than 2 channels";
+    ROI_Fit_Routine<double> roi;
+    roi.set_fit_separate_shells(false);
+
+    Spectra<double> no_channels(0);
+    std::unordered_map<std::string, double> empty_out;
+    OPTIMIZER_OUTCOME empty_outcome =
+        roi.fit_spectra(_model, &no_channels, &_elements, empty_out);
+
+    EXPECT_EQ(empty_outcome, OPTIMIZER_OUTCOME::STOPPED);
+    ASSERT_EQ(empty_out.size(), (size_t)2);
+    EXPECT_DOUBLE_EQ(empty_out.at("Fe"), 0.0);
+    EXPECT_DOUBLE_EQ(empty_out.at("Ca"), 0.0);
+
+    Spectra<double> one_channel(1);
+    one_channel.setConstant(5.0);
+    std::unordered_map<std::string, double> single_out;
+    OPTIMIZER_OUTCOME single_outcome =
+        roi.fit_spectra(_model, &one_channel, &_elements, single_out);
+
+    EXPECT_EQ(single_outcome, OPTIMIZER_OUTCOME::STOPPED);
+    ASSERT_EQ(single_out.size(), (size_t)2);
+    EXPECT_DOUBLE_EQ(single_out.at("Fe"), 0.0);
+    EXPECT_DOUBLE_EQ(single_out.at("Ca"), 0.0);
+
+    // Two channels is the shortest spectrum the clamp can handle; it must still
+    // integrate rather than bail out.
+    Spectra<double> two_channels(2);
+    two_channels.setConstant(5.0);
+    std::unordered_map<std::string, double> two_out;
+    OPTIMIZER_OUTCOME two_outcome =
+        roi.fit_spectra(_model, &two_channels, &_elements, two_out);
+
+    EXPECT_EQ(two_outcome, OPTIMIZER_OUTCOME::CONVERGED);
+    ASSERT_TRUE(two_out.contains("Fe"));
+    EXPECT_GE(two_out.at("Fe"), 0.0);
 }
 
 // ============================================================

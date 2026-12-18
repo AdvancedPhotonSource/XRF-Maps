@@ -890,31 +890,38 @@ TEST_F(CSV_IO_Test, SaveV9Specfit_MultipleRoisWriteOneRowEach)
     EXPECT_EQ(split_fields(lines[3])[0], "roi_c");
 }
 
-// BUG: save_v9_specfit (csv_io.h:322-328) reads the 28 model parameters with
-// Fit_Parameters::at(), which throws std::out_of_range when one is absent, and
-// nothing in the function catches it.  Every other entry point in csv_io.h
-// reports a problem by returning false; this one propagates an exception out to
-// the caller (and leaves a half written file behind).
-TEST_F(CSV_IO_Test, DISABLED_SaveV9Specfit_MissingModelParameter_ReturnsFalse)
+// save_v9_specfit reads the 28 model parameters with Fit_Parameters::at(),
+// which throws std::out_of_range when one is absent.  Nothing in the function
+// used to catch it, so the exception propagated out to the caller while every
+// other entry point in csv_io.h reported a problem by returning false.  The
+// row-writing loop is now wrapped in a try/catch that logs, closes the stream
+// and returns false, matching the rest of the file.
+TEST_F(CSV_IO_Test, SaveV9Specfit_MissingModelParameter_ReturnsFalse)
 {
     auto fp = make_required_fit_params();
     fp.remove(STR_SNIP_WIDTH);
 
     std::map<std::string, data_struct::Fit_Parameters<float>> rois;
     rois["roi_one"] = fp;
-    EXPECT_FALSE(io::file::csv::save_v9_specfit<float>(tmp("v9_missing.csv"), rois));
+    EXPECT_NO_THROW({
+        EXPECT_FALSE(io::file::csv::save_v9_specfit<float>(tmp("v9_missing.csv"), rois));
+    });
 }
 
-// Current behaviour of the defect above, pinned so the claim stays verifiable.
-TEST_F(CSV_IO_Test, SaveV9Specfit_MissingModelParameterThrows)
+// A missing parameter in one ROI fails the whole call, not just that row.
+TEST_F(CSV_IO_Test, SaveV9Specfit_OneBadRoiAmongGoodOnes_ReturnsFalse)
 {
-    auto fp = make_required_fit_params();
-    fp.remove(STR_SNIP_WIDTH);
+    auto bad = make_required_fit_params();
+    bad.remove(STR_COMPTON_ANGLE);
 
     std::map<std::string, data_struct::Fit_Parameters<float>> rois;
-    rois["roi_one"] = fp;
-    EXPECT_THROW(io::file::csv::save_v9_specfit<float>(tmp("v9_missing.csv"), rois),
-                 std::out_of_range);
+    rois["roi_a"] = make_required_fit_params();
+    rois["roi_b"] = bad;
+    rois["roi_c"] = make_required_fit_params();
+
+    EXPECT_NO_THROW({
+        EXPECT_FALSE(io::file::csv::save_v9_specfit<float>(tmp("v9_one_bad.csv"), rois));
+    });
 }
 
 // ============================================================
@@ -1238,33 +1245,97 @@ TEST_F(CSV_IO_Test, LoadElementInfo_UnknownElementNumberIsAdded)
     EXPECT_FLOAT_EQ(el->xrf.at("ka1"), 1.0f);
 }
 
-// BUG: csv_io.h:931 declares `std::string value;` outside the per-line loop and
-// then reads every column with `std::getline(strstream, value, ',')`.  Once the
-// line runs out of columns the stream is already in a failed state, so getline's
-// sentry fails and - per [string.io] - the target string is NOT cleared.  Every
-// remaining field therefore silently re-uses the last value that was read
-// instead of throwing, so a truncated line is accepted and the element is filled
-// with that repeated value.  The reader should reject a short line.
-TEST_F(CSV_IO_Test, DISABLED_LoadElementInfo_TruncatedLine_ReturnsFalse)
+// csv_io.h declares `std::string value;` outside the per-line loop and then
+// reads every column with `std::getline(strstream, value, ',')`.  Once the line
+// ran out of columns the stream was already in a failed state, so getline's
+// sentry failed and - per [string.io] - the target string was NOT cleared.
+// Every remaining field therefore silently re-used the last value that had been
+// read, and a truncated line was accepted with that value repeated into the
+// element.  load_element_info now counts the commas up front and rejects any
+// data line with fewer than 90 comma separated fields.
+TEST_F(CSV_IO_Test, LoadElementInfo_TruncatedLine_ReturnsFalse)
 {
     std::string p = make_file("truncated.csv", "94,Pu,1.0,2.0\n");
     EXPECT_FALSE(io::file::csv::load_element_info<float>(p));
 }
 
-// The currently observed behaviour of the defect above, pinned so the DISABLED
-// test's claim stays verifiable: a two column line leaves every later field
-// holding the last parsed value.
-TEST_F(CSV_IO_Test, LoadElementInfo_TruncatedLineIsAcceptedAndRepeatsLastValue)
+// The length check happens before the element is created or mutated, so a
+// rejected line cannot leave the previous value smeared across the element.
+TEST_F(CSV_IO_Test, LoadElementInfo_TruncatedLine_LeavesElementUntouched)
 {
-    std::string p = make_file("truncated.csv", "94,Pu,1.0,2.5\n");
-    EXPECT_TRUE(io::file::csv::load_element_info<float>(p));
+    // Seed element 94 from a complete line...
+    std::string good = make_file("pu_full.csv", make_element_info_line(94, "Pu"));
+    ASSERT_TRUE(io::file::csv::load_element_info<float>(good));
 
     auto* el = data_struct::Element_Info_Map<float>::inst()->get_element(94);
     ASSERT_NE(el, nullptr);
+    ASSERT_FLOAT_EQ(el->jump.at("O3"), 88.0f);
+
+    // ...then feed it a short line and confirm nothing was overwritten.
+    std::string bad = make_file("pu_short.csv", "94,Pu,1.0,2.5\n");
+    EXPECT_FALSE(io::file::csv::load_element_info<float>(bad));
+
+    EXPECT_EQ(el->name, "Pu");
     EXPECT_FLOAT_EQ(el->xrf.at("ka1"), 1.0f);
-    EXPECT_FLOAT_EQ(el->xrf.at("ka2"), 2.5f);
-    EXPECT_FLOAT_EQ(el->xrf.at("kb1"), 2.5f);  // should have been an error
-    EXPECT_FLOAT_EQ(el->jump.at("O3"), 2.5f);  // ...all the way to the last column
+    EXPECT_FLOAT_EQ(el->xrf.at("ka2"), 2.0f);
+    EXPECT_FLOAT_EQ(el->xrf.at("kb1"), 3.0f);
+    EXPECT_FLOAT_EQ(el->jump.at("O3"), 88.0f);
+}
+
+// Boundary: exactly 90 fields (Z, name, 88 values) is a real row and is kept;
+// one field fewer is rejected.
+TEST_F(CSV_IO_Test, LoadElementInfo_ExactlyNinetyFields_IsAccepted)
+{
+    std::string line = make_element_info_line(97, "Bk");
+    ASSERT_EQ(std::count(line.begin(), line.end(), ',') + 1, 90);
+
+    std::string p = make_file("ninety.csv", line);
+    ASSERT_TRUE(io::file::csv::load_element_info<float>(p));
+
+    auto* el = data_struct::Element_Info_Map<float>::inst()->get_element(97);
+    ASSERT_NE(el, nullptr);
+    EXPECT_EQ(el->name, "Bk");
+    EXPECT_FLOAT_EQ(el->jump.at("O3"), 88.0f);
+}
+
+TEST_F(CSV_IO_Test, LoadElementInfo_EightyNineFields_IsRejected)
+{
+    // Drop the final column, leaving 89 fields.
+    std::string line = make_element_info_line(98, "Cf");
+    line.pop_back();                          // '\n'
+    line.erase(line.rfind(','));              // last value
+    line += "\n";
+    ASSERT_EQ(std::count(line.begin(), line.end(), ',') + 1, 89);
+
+    std::string p = make_file("eightynine.csv", line);
+    EXPECT_FALSE(io::file::csv::load_element_info<float>(p));
+}
+
+// The real reference table is the thing the new field-count guard must not
+// reject; every one of its rows has exactly 90 fields.
+TEST_F(CSV_IO_Test, LoadElementInfo_ReferenceLibraryStillLoads)
+{
+    // The test binary's working directory is not fixed, so walk up looking for
+    // the repository's reference/ directory.
+    std::filesystem::path ref;
+    std::filesystem::path dir = std::filesystem::current_path();
+    for (int i = 0; i < 6; ++i)
+    {
+        std::filesystem::path candidate = dir / "reference" / "xrf_library.csv";
+        if (std::filesystem::exists(candidate))
+        {
+            ref = candidate;
+            break;
+        }
+        if (!dir.has_parent_path() || dir.parent_path() == dir) break;
+        dir = dir.parent_path();
+    }
+    if (ref.empty())
+    {
+        GTEST_SKIP() << "reference/xrf_library.csv not found above "
+                     << std::filesystem::current_path().string();
+    }
+    EXPECT_TRUE(io::file::csv::load_element_info<float>(ref.string()));
 }
 
 TEST_F(CSV_IO_Test, LoadElementInfo_NonNumericField_ReturnsFalse)
@@ -1280,9 +1351,9 @@ TEST_F(CSV_IO_Test, LoadElementInfo_NonNumericField_ReturnsFalse)
 
 TEST_F(CSV_IO_Test, LoadElementInfo_EveryTruncatedPrefix_NeverCrashes)
 {
-    // Note: because of the getline defect documented above, a truncated line is
-    // accepted rather than rejected; what is asserted here is that no prefix
-    // throws, crashes or reads out of bounds.
+    // A truncated prefix is now rejected by the field-count guard rather than
+    // silently accepted; what is asserted here is that no prefix throws,
+    // crashes or reads out of bounds.
     const std::string full = make_element_info_line(96, "Cm");
     for (size_t len = 0; len <= full.size(); ++len)
     {

@@ -956,33 +956,44 @@ TEST(PrintSmoke, PrintOnEmptyContainer)
     EXPECT_NO_THROW(fp.print_non_fixed());
 }
 
-// BUG (fit_parameters.cpp:400-413): Fit_Parameters::print() computes the column
-// padding as `size_t spaces = 10 - value.length()`. Any parameter built with the
-// two-argument Fit_Param(name, value) constructor gets max_val =
-// numeric_limits<T>::max(), whose std::to_string() form is 46 characters, so the
-// subtraction wraps around and std::string::append(huge, ' ') throws
-// std::length_error. The same wrap happens for any name longer than 24 chars.
-// Enable once print() clamps the padding.
-TEST(PrintSmoke, DISABLED_PrintSurvivesWideValuesAndLongNames)
+// REGRESSION TEST for a fixed bug (fit_parameters.cpp, Fit_Parameters::print()).
+// print() used to compute the column padding as `size_t spaces = 10 - value.length()`.
+// Any parameter built with the two-argument Fit_Param(name, value) constructor gets
+// max_val = numeric_limits<T>::max(), whose std::to_string() form is 46 characters, so
+// the subtraction wrapped around and std::string::append(huge, ' ') threw
+// std::length_error. The same wrap happened for any name longer than 24 chars.
+// print() now pads through a pad_to(s, width) helper that only appends when
+// s.length() < width, so over-wide fields are simply left unpadded.
+// print_non_fixed() shares the same call site in the pretty-printing path, so it is
+// exercised here too.
+TEST(PrintSmoke, PrintSurvivesWideValuesAndLongNames)
 {
     Fit_Parameters<double> fp;
-    fp.add_parameter(Fit_Param<double>("A", 1.0));  // max_val == DBL_MAX
+    fp.add_parameter(Fit_Param<double>("A", 1.0));  // max_val == DBL_MAX, FIXED
     fp.add_parameter(Fit_Param<double>("A_NAME_LONGER_THAN_TWENTY_FOUR_CHARACTERS",
                                        0.0, 9.0, 1.0, 0.1, E_Bound_Type::FIT));
+    // a non-fixed parameter that also carries the 46-character DBL_MAX bound, so
+    // print_non_fixed() sees a wide field as well
+    fp.add_parameter(Fit_Param<double>("WIDE_AND_NON_FIXED", 1.0, E_Bound_Type::FIT));
+
     EXPECT_NO_THROW(fp.print());
+    EXPECT_NO_THROW(fp.print_non_fixed());
 }
 
-// BUG (fit_parameters.cpp:201): Fit_Parameters::from_array(std::vector<T>&)
-// unconditionally takes `&arr[0]`, which is undefined behaviour for an empty
-// vector (libc++ asserts in a hardened build). It should bail out, or use
-// arr.data(), when the vector is empty.
-TEST(ToFromArray, DISABLED_FromArrayHandlesEmptyVector)
+// REGRESSION TEST for a fixed bug (fit_parameters.cpp,
+// Fit_Parameters::from_array(std::vector<T>&)). It used to take `&arr[0]`
+// unconditionally, which is undefined behaviour for an empty vector (libc++ asserts
+// in a hardened build). An empty array is reachable whenever every parameter is
+// FIXED, since to_array() then returns nothing. It now calls arr.data().
+TEST(ToFromArray, FromArrayHandlesEmptyVector)
 {
     Fit_Parameters<double> fp;
     fp.add_parameter(Fit_Param<double>("A", 1.0));  // FIXED, so to_array() is empty
     std::vector<double> arr = fp.to_array();
     ASSERT_TRUE(arr.empty());
     EXPECT_NO_THROW(fp.from_array(arr));
+    // the FIXED parameter is untouched by the no-op round trip
+    EXPECT_DOUBLE_EQ(fp.value("A"), 1.0);
 }
 
 // ============================================================

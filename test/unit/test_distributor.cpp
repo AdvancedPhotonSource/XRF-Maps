@@ -16,7 +16,6 @@
 #include <vector>
 
 #include "workflow/distributor.h"
-#include "workflow/pipeline.h"
 #include "workflow/sink.h"
 #include "workflow/source.h"
 
@@ -643,72 +642,5 @@ TEST(Sink, FullSourceDistributorSinkChainDeliversEveryBlock)
     }
 }
 
-// ----------------------------------------------------------------------------
-// Pipeline
-// ----------------------------------------------------------------------------
-
-template<typename T, typename = void>
-struct has_callback_connect : std::false_type
-{
-};
-template<typename T>
-struct has_callback_connect<
-    T,
-    std::void_t<decltype(std::declval<T&>().connect(std::declval<std::function<void (int)> >()))> >
-    : std::true_type
-{
-};
-
-template<typename T, typename = void>
-struct has_get_job_queue : std::false_type
-{
-};
-template<typename T>
-struct has_get_job_queue<T, std::void_t<decltype(std::declval<T&>().get_job_queue())> >
-    : std::true_type
-{
-};
-
-template<typename T, typename = void>
-struct has_set_function_void_ptr : std::false_type
-{
-};
-template<typename T>
-struct has_set_function_void_ptr<
-    T,
-    std::void_t<decltype(std::declval<T&>().set_function(std::declval<std::function<int (void*)> >()))> >
-    : std::true_type
-{
-};
-
-// workflow::Simple_Pipeline (src/workflow/pipeline.h:69-99) is dead code that
-// cannot be instantiated: its constructor calls Source::connect(callback),
-// Distributor::connect(queue) and Sink::get_job_queue(), and its
-// set_producer_func() calls Source::set_function() - none of which exist on the
-// current Source/Distributor/Sink. It is never instantiated anywhere in the
-// tree (pipeline.cpp is entirely commented out), so this only bites whoever
-// tries to use it next. These assertions pin the mismatch instead of writing a
-// test that would not compile.
-TEST(SimplePipeline, RequiredSourceAndSinkApiDoesNotExist)
-{
-    static_assert(!has_callback_connect<Source<int> >::value,
-                  "Source::connect(std::function) now exists; Simple_Pipeline can be revived");
-    static_assert(!has_set_function_void_ptr<Source<int> >::value,
-                  "Source::set_function now exists; Simple_Pipeline can be revived");
-    static_assert(!has_get_job_queue<Sink<int> >::value,
-                  "Sink::get_job_queue() now exists; Simple_Pipeline can be revived");
-    static_assert(!has_get_job_queue<Distributor<int, int> >::value,
-                  "Distributor::get_job_queue() now exists");
-    SUCCEED();
-}
-
-// Enabling this test would make the translation unit fail to compile, because
-// instantiating Simple_Pipeline<int> instantiates the broken constructor above.
-TEST(SimplePipeline, DISABLED_CanBeConstructedAndRun)
-{
-    FAIL() << "workflow::Simple_Pipeline cannot be instantiated: its constructor calls "
-              "Source::connect(callback), Distributor::connect(queue) and Sink::get_job_queue(), "
-              "none of which exist (src/workflow/pipeline.h:69-99)";
-}
 
 } // namespace

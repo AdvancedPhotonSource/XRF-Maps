@@ -243,29 +243,46 @@ TEST_F(File_Scan_Test, FindByExt_EmptySearchString_MatchesEveryEligibleFile)
     EXPECT_EQ(found.size(), 2u);
 }
 
-// Documents a real defect rather than asserting it as correct behaviour.
-// In find_all_dataset_files_by_ext (src/io/file/file_scan.cpp:172) the test is
+// find_all_dataset_files_by_ext tests
 //     fname.rfind(search_str) == fname.size() - search_str_size
-// When search_str is exactly one character longer than fname, the right-hand
-// side underflows to SIZE_MAX, which is also std::string::npos - the value
-// rfind() returns when there is no match. The two compare equal and a
-// non-matching file is reported as a hit.
-TEST(File_Scan_Bugs, DISABLED_FindByExt_SearchStringOneCharLongerThanName_FalsePositive)
+// When search_str was longer than fname, the right-hand side underflowed to
+// SIZE_MAX, which is also std::string::npos - the value rfind() returns when
+// there is no match. The two compared equal and a non-matching file was
+// reported as a hit. The loop now guards with fname.size() >= search_str_size
+// (alongside the pre-existing fname.size() > 4 minimum-name-length rule).
+TEST_F(File_Scan_Test, FindByExt_SearchStringLongerThanName_NoFalsePositive)
 {
-    fs::path dir = fs::temp_directory_path() / "xrf_file_scan_bug_ext";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-    {
-        std::ofstream out((dir / "abcde").string());
-        out << "x";
-    }
+    fs::path d = mkdir_p("longer_search");
+    touch(d, "abcde");   // 5 chars, so the > 4 guard does not hide the result
 
     // "abcde" does not end with "zabcde", so this must be empty.
-    auto found = io::file::File_Scan::inst()->find_all_dataset_files_by_ext(dir.string(), "zabcde");
-    EXPECT_TRUE(found.empty()) << "size_t underflow makes npos compare equal";
+    auto one_longer = scan()->find_all_dataset_files_by_ext(d.string(), "zabcde");
+    EXPECT_TRUE(one_longer.empty()) << "size_t underflow made npos compare equal";
 
-    fs::remove_all(dir, ec);
+    // ...and the same holds when the search string is much longer.
+    auto much_longer = scan()->find_all_dataset_files_by_ext(
+        d.string(), "wwwwwwwwwwwwwwwwwwwwzabcde");
+    EXPECT_TRUE(much_longer.empty());
+
+    // A name that really does end with the search string is still found.
+    touch(d, "zabcde");
+    auto real_hit = scan()->find_all_dataset_files_by_ext(d.string(), "zabcde");
+    ASSERT_EQ(real_hit.size(), 1u);
+    EXPECT_EQ(real_hit[0], "zabcde");
+}
+
+// find_all_dataset_files_by_list had the same underflow in its per-suffix loop
+// and got the equivalent guard (a continue when fname.size() < suffix size).
+TEST_F(File_Scan_Test, FindByList_SearchStringLongerThanName_NoFalsePositive)
+{
+    fs::path d = mkdir_p("by_list_longer_search");
+    touch(d, "abcde");
+    touch(d, "run_0.nc");
+
+    std::vector<std::string> search = { "zabcde", "_0.nc" };
+    auto found = scan()->find_all_dataset_files_by_list(d.string(), search);
+    ASSERT_EQ(found.size(), 1u) << "size_t underflow made npos compare equal";
+    EXPECT_EQ(found[0], "run_0.nc");
 }
 
 // ============================================================
@@ -578,26 +595,39 @@ TEST_F(File_Scan_Test, SortBySize_MissingNonMdaFile_IsDropped)
     EXPECT_EQ(files[0], "present.nc");
 }
 
-// Documents a real defect. sort_dataset_files_by_size (file_scan.cpp:342) does
+// sort_dataset_files_by_size used to do
 //     itr.compare(itr.length() - ending.length(), ending.length(), ".mda")
 // without first checking that itr is at least 4 characters long. For a shorter
-// name, itr.length() - 4 wraps around and std::string::compare throws
-// std::out_of_range, which escapes the function.
-TEST(File_Scan_Bugs, DISABLED_SortBySize_NameShorterThanDotMda_ThrowsOutOfRange)
+// name, itr.length() - 4 wrapped around and std::string::compare threw
+// std::out_of_range out of the function. The length is now checked first, so a
+// name shorter than the ending is simply treated as a non-.mda file.
+TEST_F(File_Scan_Test, SortBySize_NameShorterThanDotMda_IsHandledAsNonMda)
 {
-    fs::path dir = fs::temp_directory_path() / "xrf_file_scan_bug_sort";
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    fs::create_directories(dir);
-    {
-        std::ofstream out((dir / "ab").string());
-        out << "xy";
-    }
+    fs::path d = mkdir_p("sortsz_short_name");
+    touch(d, "ab", 2);
 
     std::vector<std::string> files = { "ab" };
-    EXPECT_NO_THROW(io::file::File_Scan::inst()->sort_dataset_files_by_size(dir.string(), &files));
+    ASSERT_NO_THROW(scan()->sort_dataset_files_by_size(d.string(), &files));
 
-    fs::remove_all(dir, ec);
+    // "ab" is not a .mda, so it is measured by file size and survives.
+    ASSERT_EQ(files.size(), 1u);
+    EXPECT_EQ(files[0], "ab");
+}
+
+TEST_F(File_Scan_Test, SortBySize_ShortNamesSortAlongsideNormalOnes)
+{
+    fs::path d = mkdir_p("sortsz_short_mixed");
+    touch(d, "ab", 7);
+    touch(d, "c", 900);
+    touch(d, "medium.nc", 100);
+
+    std::vector<std::string> files = { "ab", "medium.nc", "c" };
+    ASSERT_NO_THROW(scan()->sort_dataset_files_by_size(d.string(), &files));
+
+    ASSERT_EQ(files.size(), 3u);
+    EXPECT_EQ(files[0], "c");
+    EXPECT_EQ(files[1], "medium.nc");
+    EXPECT_EQ(files[2], "ab");
 }
 
 // ============================================================

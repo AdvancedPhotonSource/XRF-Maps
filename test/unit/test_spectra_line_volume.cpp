@@ -681,8 +681,6 @@ TEST(SpectraVolumeIntegratePolar, EvenRowsGoLeftOddRowsGoRight)
     fill_volume<double>(vol);
     // row 0: 1,2   row 1: 11,12   row 2: 21,22   row 3: 31,32
 
-    // Pre-sized and zeroed: integrate_polar accumulates into whatever the
-    // caller hands it (see the DISABLED test below).
     Spectra<double> lhs(3);
     Spectra<double> rhs(3);
 
@@ -778,26 +776,22 @@ TEST(SpectraVolumeIntegratePolar, ZeroRowVolumeLeavesOutputsUntouched)
     EXPECT_FLOAT_EQ(rhs[1], 8.0f);
 }
 
-// BUG (src/data_struct/spectra_volume.cpp:146-147): integrate_polar() calls
-// lhs.resize(n) / rhs.resize(n) and then accumulates with `lhs += ...`.
-// Eigen's resize() reallocates *uninitialized* storage whenever the length
-// changes, so if the caller passes a Spectra whose size differs from the
-// volume's sample count (e.g. a default-constructed one, which is what
-// `Spectra<T> lhs;` gives you), the sums start from garbage - typically the
-// huge values such as -3.2e+38 seen in downstream maps. The outputs are also
-// never zeroed when the size already matches, so calling integrate_polar twice
-// with the same buffers silently doubles the result.
-//
-// Suggested fix: use setZero(n) instead of resize(n) in both places.
-// Enabling this test would read uninitialized memory, so it stays disabled.
-TEST(SpectraVolumeIntegratePolar, DISABLED_DefaultConstructedOutputsAreNotZeroedFirst)
+// REGRESSION (fixed in src/data_struct/spectra_volume.cpp): integrate_polar()
+// used to call lhs.resize(n) / rhs.resize(n) and then accumulate with
+// `lhs += ...`. Eigen's resize() reallocates *uninitialized* storage whenever
+// the length changes, so a caller passing a Spectra whose size differed from
+// the volume's sample count (e.g. a default-constructed one, which is what
+// `Spectra<T> lhs;` gives you) started the sums from garbage - typically the
+// huge values such as -3.2e+38 that showed up in downstream maps.
+// Both calls are now setZero(n), so the outputs are always zeroed first.
+TEST(SpectraVolumeIntegratePolar, DefaultConstructedOutputsAreZeroedFirst)
 {
     Spectra_Volume<double> vol;
     vol.resize_and_zero(2, 1, 3);
     vol[0][0].setConstant(1.0);
     vol[1][0].setConstant(2.0);
 
-    Spectra<double> lhs;  // size 0 -> resize() hands back uninitialized memory
+    Spectra<double> lhs;  // size 0 -> resize() used to hand back uninitialized memory
     Spectra<double> rhs;
     ASSERT_TRUE(vol.integrate_polar(lhs, rhs));
 
@@ -808,9 +802,10 @@ TEST(SpectraVolumeIntegratePolar, DISABLED_DefaultConstructedOutputsAreNotZeroed
     }
 }
 
-// Same root cause, observable without touching uninitialized memory: a second
-// call accumulates on top of the first instead of replacing it.
-TEST(SpectraVolumeIntegratePolar, DISABLED_RepeatedCallsShouldNotAccumulate)
+// Same root cause, observable without touching uninitialized memory: before the
+// fix, resize() left a same-sized buffer untouched, so a second call accumulated
+// on top of the first instead of replacing it (1.0 became 2.0, 2.0 became 4.0).
+TEST(SpectraVolumeIntegratePolar, RepeatedCallsDoNotAccumulate)
 {
     Spectra_Volume<double> vol;
     vol.resize_and_zero(2, 1, 2);
@@ -822,8 +817,8 @@ TEST(SpectraVolumeIntegratePolar, DISABLED_RepeatedCallsShouldNotAccumulate)
     ASSERT_TRUE(vol.integrate_polar(lhs, rhs));
     ASSERT_TRUE(vol.integrate_polar(lhs, rhs));
 
-    EXPECT_DOUBLE_EQ(lhs[0], 1.0);  // actually 2.0 today
-    EXPECT_DOUBLE_EQ(rhs[0], 2.0);  // actually 4.0 today
+    EXPECT_DOUBLE_EQ(lhs[0], 1.0);
+    EXPECT_DOUBLE_EQ(rhs[0], 2.0);
 }
 
 // ============================================================
@@ -964,33 +959,91 @@ TEST(SpectraVolumeScalerMaps, DoesNotReplaceAnExistingMapOfTheSameSize)
     EXPECT_DOUBLE_EQ(scan_info.scaler_maps[STR_ELT]->values(0, 0), 5.0);
 }
 
-// BUG (src/data_struct/spectra_volume.cpp:232-247, via
-// Scan_Info::initialize_scaler_map_with_dims at src/data_struct/scan_info.h:276):
-// initialize_scaler_map_with_dims() is a try_emplace, so when one of ELT / ERT /
-// ICR / OCR / Dead_Time already exists with *different* dimensions it is kept at
-// its old size. generate_scaler_maps() then writes values(i, j) for every pixel
-// of the volume with no bounds check (NDEBUG is defined in RelWithDebInfo, so
-// Eigen's assertions are compiled out), running off the end of the smaller
-// array and scribbling over neighbouring heap - one plausible source of the
-// -3.2e+38 garbage that shows up in saved maps.
+// REGRESSION (fixed in Spectra_Volume::generate_scaler_maps,
+// src/data_struct/spectra_volume.cpp): Scan_Info::initialize_scaler_map_with_dims()
+// is a try_emplace, so when one of ELT / ERT / ICR / OCR / Dead_Time already
+// existed with *different* dimensions it was kept at its old size.
+// generate_scaler_maps() then wrote values(i, j) for every pixel of the volume
+// with no bounds check (NDEBUG is defined in RelWithDebInfo, so Eigen's
+// assertions are compiled out), running off the end of the smaller array and
+// scribbling over neighbouring heap - one plausible source of the -3.2e+38
+// garbage that showed up in saved maps.
 //
-// Suggested fix: resize the existing map (or use insert_or_assign) when its
-// dimensions do not match rows x cols.
-// Enabling this test would corrupt the heap, so it stays disabled.
-TEST(SpectraVolumeScalerMaps, DISABLED_ExistingUndersizedMapIsWrittenOutOfBounds)
+// initialize_scaler_map_with_dims() is deliberately still first-one-wins (other
+// callers rely on that, see ScanInfo.InitializeScalerMapDoesNotOverwriteAnExistingOne).
+// The fix is in generate_scaler_maps(), which owns and fully rewrites these five
+// maps and so resizes any of them whose dimensions do not match the volume.
+TEST(SpectraVolumeScalerMaps, ExistingUndersizedMapIsResizedToTheVolume)
 {
     Spectra_Volume<double> vol;
     vol.resize_and_zero(8, 8, 2);
+    for (size_t r = 0; r < 8; r++)
+    {
+        for (size_t c = 0; c < 8; c++)
+        {
+            vol[r][c].elapsed_livetime((double)(r * 8 + c));
+        }
+    }
 
     Scan_Info<double> scan_info;
     // A 1x1 ELT map left over from an earlier step.
     scan_info.initialize_scaler_map_with_dims(STR_ELT, 1, 1, false, "seconds");
+    auto preexisting = scan_info.scaler_maps[STR_ELT];
 
     vol.generate_scaler_maps(scan_info);
 
-    // Intended behaviour: the map is grown to match the volume.
-    EXPECT_EQ(scan_info.scaler_maps[STR_ELT]->values.rows(), 8);
-    EXPECT_EQ(scan_info.scaler_maps[STR_ELT]->values.cols(), 8);
+    // The map object is reused (first-one-wins) but grown to match the volume...
+    EXPECT_EQ(scan_info.scaler_maps[STR_ELT], preexisting) << "map object must be reused";
+    ASSERT_EQ(scan_info.scaler_maps[STR_ELT]->values.rows(), 8);
+    ASSERT_EQ(scan_info.scaler_maps[STR_ELT]->values.cols(), 8);
+    // ...and every pixel is written, not just the one that used to fit.
+    for (Eigen::Index r = 0; r < 8; r++)
+    {
+        for (Eigen::Index c = 0; c < 8; c++)
+        {
+            EXPECT_DOUBLE_EQ(scan_info.scaler_maps[STR_ELT]->values(r, c), (double)(r * 8 + c))
+                << r << "," << c;
+        }
+    }
+    // The four maps created fresh here are sized to the volume as usual.
+    for (const std::string& name : {STR_ERT, STR_ICR, STR_OCR, STR_DEAD_TIME})
+    {
+        ASSERT_TRUE(scan_info.scaler_maps.contains(name)) << name;
+        EXPECT_EQ(scan_info.scaler_maps[name]->values.rows(), 8) << name;
+        EXPECT_EQ(scan_info.scaler_maps[name]->values.cols(), 8) << name;
+    }
+}
+
+TEST(SpectraVolumeScalerMaps, ExistingOversizedMapIsShrunkToTheVolume)
+{
+    // The mirror image of the case above: a map left over from a *larger* scan
+    // must not keep stale pixels past the end of this volume.
+    Spectra_Volume<double> vol;
+    vol.resize_and_zero(2, 3, 2);
+    for (size_t r = 0; r < 2; r++)
+    {
+        for (size_t c = 0; c < 3; c++)
+        {
+            vol[r][c].elapsed_realtime((double)(r * 3 + c + 1));
+        }
+    }
+
+    Scan_Info<double> scan_info;
+    scan_info.initialize_scaler_map_with_dims(STR_ERT, 9, 9, false, "seconds");
+    scan_info.scaler_maps[STR_ERT]->values.setConstant(-1.0);
+
+    vol.generate_scaler_maps(scan_info);
+
+    ASSERT_EQ(scan_info.scaler_maps[STR_ERT]->values.rows(), 2);
+    ASSERT_EQ(scan_info.scaler_maps[STR_ERT]->values.cols(), 3);
+    for (Eigen::Index r = 0; r < 2; r++)
+    {
+        for (Eigen::Index c = 0; c < 3; c++)
+        {
+            EXPECT_DOUBLE_EQ(scan_info.scaler_maps[STR_ERT]->values(r, c), (double)(r * 3 + c + 1))
+                << r << "," << c;
+        }
+    }
 }
 
 // ============================================================
@@ -1213,17 +1266,13 @@ TEST(SpectraVolumeRagged, ColsOnlyReportsTheFirstRow)
     EXPECT_EQ(vol[2].size(), (size_t)1);
 }
 
-// BUG (src/data_struct/spectra_volume.cpp:110-119 and 159-168):
-// integrate() and integrate_polar() bound their inner loop with
-// `_data_vol[0].size()` - the first row's column count - and then index
-// `_data_vol[i][j]` for every row. A volume whose rows have different lengths
-// (reachable through the public `volume[r].alloc_row_size(n)`) therefore reads
-// past the end of the shorter std::vector. generate_scaler_maps() has the same
-// shape of problem.
-//
-// Suggested fix: bound the inner loop with `_data_vol[i].size()`.
-// Enabling this test would read out of bounds, so it stays disabled.
-TEST(SpectraVolumeRagged, DISABLED_IntegrateReadsPastTheEndOfShortRows)
+// REGRESSION (fixed in src/data_struct/spectra_volume.cpp): integrate() and
+// integrate_polar() used to bound their inner loop with `_data_vol[0].size()` -
+// the first row's column count - and then index `_data_vol[i][j]` for every row.
+// A volume whose rows have different lengths (reachable through the public
+// `volume[r].alloc_row_size(n)`) therefore read past the end of the shorter
+// std::vector. Both now bound the inner loop with `_data_vol[i].size()`.
+TEST(SpectraVolumeRagged, IntegrateOnlySumsTheColumnsEachRowActuallyHas)
 {
     Spectra_Volume<double> vol;
     vol.resize_and_zero(2, 4, 2);
@@ -1232,6 +1281,22 @@ TEST(SpectraVolumeRagged, DISABLED_IntegrateReadsPastTheEndOfShortRows)
 
     Spectra<double> integrated = vol.integrate();
 
-    // Intended behaviour: only the columns that actually exist are summed.
+    ASSERT_EQ(integrated.size(), 2);
     EXPECT_DOUBLE_EQ(integrated[0], 1 + 2 + 3 + 4 + 11);
+    EXPECT_DOUBLE_EQ(integrated[1], 1 + 2 + 3 + 4 + 11);
+}
+
+TEST(SpectraVolumeRagged, IntegratePolarOnlySumsTheColumnsEachRowActuallyHas)
+{
+    Spectra_Volume<double> vol;
+    vol.resize_and_zero(2, 4, 2);
+    fill_volume<double>(vol);
+    vol[1].alloc_row_size(1);  // row 1 -> rhs, and only has 1 column
+
+    Spectra<double> lhs(2);
+    Spectra<double> rhs(2);
+    ASSERT_TRUE(vol.integrate_polar(lhs, rhs));
+
+    EXPECT_DOUBLE_EQ(lhs[0], 1 + 2 + 3 + 4);
+    EXPECT_DOUBLE_EQ(rhs[0], 11);
 }

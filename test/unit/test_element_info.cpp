@@ -251,12 +251,12 @@ TEST(ElementInfoDefaults, InitExtraEnergiesResizesAllThreeArrays)
     EXPECT_EQ(e.extra_f2.size(), (size_t)5);
 }
 
-// BUG (element_info.cpp:121-240): Element_Info's constructor never initialises the
-// `energies` pointer, so a default constructed Element_Info carries a dangling
-// pointer until something calls Element_Info_Map::add_element(). get_f2(),
-// calc_beta() and get_energies_between() all dereference it unconditionally.
-// Enable once the constructor sets energies = nullptr (and the readers null-check).
-TEST(ElementInfoDefaults, DISABLED_EnergiesPointerStartsNull)
+// REGRESSION TEST for a fixed bug (element_info.cpp, Element_Info's constructor).
+// The constructor used to leave the `energies` pointer uninitialised, so a default
+// constructed Element_Info carried an indeterminate pointer until something called
+// Element_Info_Map::add_element(); get_f2(), calc_beta() and get_energies_between()
+// all dereferenced it unconditionally. The constructor now sets energies = nullptr.
+TEST(ElementInfoDefaults, EnergiesPointerStartsNull)
 {
     Element_Info<float> e;
     EXPECT_EQ(e.energies, nullptr);
@@ -344,14 +344,15 @@ TEST_F(EnergyGridTest, AboveTheGridLeavesTheLowEnergyUntouched)
     EXPECT_DOUBLE_EQ(hi, 20000.0);
 }
 
-// BUG (element_info.cpp:282-304): get_energies_between() computes
-// `*out_high_idx = energies->size() - 1` and loops to `energies->size() - 1`
-// without guarding against an empty grid, so size_t wraps to SIZE_MAX and the
-// loop reads far out of bounds. The Element_Info_Map singleton hands out elements
-// whose `energies` vector is empty until henke.xdr (or xraylib) is loaded, so this
-// is reachable. Enable once the function returns early for a grid of fewer than
-// two points.
-TEST(EnergyGridBugs, DISABLED_EmptyEnergyGridDoesNotReadOutOfBounds)
+// REGRESSION TEST for a fixed bug (element_info.cpp, get_energies_between()).
+// It used to compute `*out_high_idx = energies->size() - 1` and loop up to
+// `energies->size() - 1` without guarding against an empty grid, so the size_t
+// subtraction wrapped to SIZE_MAX and the loop read far out of bounds. The
+// Element_Info_Map singleton hands out elements whose `energies` vector is empty
+// until henke.xdr (or xraylib) is loaded, so this was reachable from
+// Fit_Element_Map::generate_energy_ratio(). The function now sets both out indices
+// to 0 and returns early when energies == nullptr or the grid is empty.
+TEST(EnergyGridBugs, EmptyEnergyGridDoesNotReadOutOfBounds)
 {
     std::vector<float> empty_grid;
     Element_Info<double> e;
@@ -364,6 +365,28 @@ TEST(EnergyGridBugs, DISABLED_EmptyEnergyGridDoesNotReadOutOfBounds)
     EXPECT_NO_THROW(e.get_energies_between(1000.0, &lo, &hi, &lo_idx, &hi_idx));
     EXPECT_EQ(lo_idx, (size_t)0);
     EXPECT_EQ(hi_idx, (size_t)0);
+    // NOTE: the early-return path writes only the two index out-parameters. The
+    // energy out-parameters *out_low / *out_high are deliberately left untouched,
+    // matching the existing out-of-grid behaviour (see the
+    // EnergyGridTest.{Below,Above}TheGrid... cases).
+    EXPECT_DOUBLE_EQ(lo, -1.0);
+    EXPECT_DOUBLE_EQ(hi, -1.0);
+}
+
+// Same early return, reached through a null `energies` pointer rather than an empty
+// vector - which is exactly the state a default constructed Element_Info is in.
+TEST(EnergyGridBugs, NullEnergyGridDoesNotDereference)
+{
+    Element_Info<double> e;
+    ASSERT_EQ(e.energies, nullptr);
+
+    double lo = -1.0, hi = -1.0;
+    size_t lo_idx = 999, hi_idx = 999;
+    EXPECT_NO_THROW(e.get_energies_between(1000.0, &lo, &hi, &lo_idx, &hi_idx));
+    EXPECT_EQ(lo_idx, (size_t)0);
+    EXPECT_EQ(hi_idx, (size_t)0);
+    EXPECT_DOUBLE_EQ(lo, -1.0);
+    EXPECT_DOUBLE_EQ(hi, -1.0);
 }
 
 // ============================================================
@@ -627,7 +650,10 @@ TEST(ElementInfoMapMutation, AddElementRegistersByNameAndNumber)
     // a Z well outside generate_default_elements(1, 100) so nothing is overwritten
     const int z = 150;
     const std::string name = "XrfUnitTestElement";
-    ASSERT_FALSE(map->contains(name));
+    // No precondition on contains(name): the map is a process-global singleton that
+    // keeps whatever this test added, so under --gtest_repeat the second iteration
+    // would see its own leftover entry. add_element() replaces an existing key, so
+    // registering again is well defined either way.
 
     Element_Info<float>* e = new Element_Info<float>();
     e->number = z;
@@ -662,30 +688,52 @@ TEST(ElementInfoMapMutation, AddElementReplacesAnExistingNumber)
     EXPECT_EQ(map->get_element("XrfUnitTestReplaceA"), first);
 }
 
-// BUG (element_info.cpp:609-620): Element_Info_Map::get_element() uses
+// REGRESSION TEST for a fixed bug (element_info.cpp, both
+// Element_Info_Map::get_element() overloads). They used to look the key up with
 // std::unordered_map::operator[], which default-inserts a nullptr entry for any key
-// it does not know. A single failed lookup therefore makes contains() report true
-// for that key ever after - gen_element_map() in fit_element_map.h does exactly this
-// lookup for every unrecognised element name. get_element() should use find().
-// Enable once the lookup is non-mutating.
-TEST(ElementInfoMapMutation, DISABLED_FailedLookupDoesNotPoisonTheMap)
+// it does not know, so a single failed lookup made contains() and is_element()
+// report true for that key ever after - gen_element_map() in fit_element_map.h does
+// exactly this lookup for every unrecognised element name, so one bad name in a
+// params-override file poisoned the table for the rest of the process. Both
+// overloads now use find() and the lookup is non-mutating.
+TEST(ElementInfoMapMutation, FailedLookupDoesNotPoisonTheMap)
 {
     Element_Info_Map<float>* map = Element_Info_Map<float>::inst();
     const std::string missing = "XrfUnitTestMissingElement";
 
     ASSERT_FALSE(map->contains(missing));
     EXPECT_EQ(map->get_element(missing), nullptr);
-    EXPECT_FALSE(map->contains(missing));   // currently true
-    EXPECT_FALSE(map->is_element(missing)); // currently true
+    EXPECT_FALSE(map->contains(missing));
+    EXPECT_FALSE(map->is_element(missing));
+
+    // repeating the miss must stay harmless
+    EXPECT_EQ(map->get_element(missing), nullptr);
+    EXPECT_FALSE(map->contains(missing));
+}
+
+TEST(ElementInfoMapMutation, FailedLookupByNumberDoesNotPoisonTheMap)
+{
+    // The by-number overload had the same operator[] bug; a missed Z must not create
+    // an entry that a later get_element(Z) would hand back as a non-null pointer.
+    Element_Info_Map<double>* map = Element_Info_Map<double>::inst();
+    const int missing_z = 8888;
+
+    EXPECT_EQ(map->get_element(missing_z), nullptr);
+    EXPECT_EQ(map->get_element(missing_z), nullptr);
+
+    // a real element is still reachable afterwards, so the table is intact
+    Element_Info<double>* fe = map->get_element(26);
+    ASSERT_NE(fe, nullptr);
+    EXPECT_EQ(fe->number, 26);
 }
 
 TEST(ElementInfoMapMutation, FailedLookupReturnsNullptr)
 {
-    // Documents today's behaviour: the lookup itself returns nullptr (and, see the
-    // disabled test above, inserts a null entry as a side effect).
+    // A miss still returns nullptr - now without the default-insert side effect.
     Element_Info_Map<double>* map = Element_Info_Map<double>::inst();
     EXPECT_EQ(map->get_element("XrfUnitTestAnotherMissingElement"), nullptr);
     EXPECT_EQ(map->get_element(9999), nullptr);
+    EXPECT_FALSE(map->contains("XrfUnitTestAnotherMissingElement"));
 }
 
 // ============================================================

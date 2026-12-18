@@ -580,12 +580,16 @@ TEST_F(ScalerLookupTest, OverrideReplacesTheLabelWhenReusingTheSamePv)
     EXPECT_EQ(label, "New");
 }
 
-TEST_F(ScalerLookupTest, OverrideWithANewPvLeavesTheOldPvMappedToTheSameLabel)
+TEST_F(ScalerLookupTest, OverrideOnlyRemovesPvsForTheLabelBeingOverridden)
 {
-    // Current behaviour (see the DISABLED test below for the apparent intent):
-    // the "override" only inserts; the previously registered PV for that label
-    // is still resolvable.
+    // The erase is by label, so other labels in the same map - and the whole
+    // other (time-normalized) map - must be left alone. Before the fix the
+    // non-time-normalized branch walked time_normalized_scaler_pv_label_map
+    // while erasing from scaler_pv_label_map, i.e. the wrong container.
     Scaler_Lookup::inst()->add_beamline_scaler("OvrBL", "US_IC", "PV:OVR_OLD", false);
+    Scaler_Lookup::inst()->add_beamline_scaler("OvrBL", "DS_IC", "PV:OVR_OTHER", false);
+    Scaler_Lookup::inst()->add_beamline_scaler("OvrBL", "US_IC", "PV:OVR_NORM_KEEP", true);
+
     Scaler_Lookup::inst()->add_override_beamline_scaler("OvrBL", "US_IC", "PV:OVR_REPL", false);
 
     std::string label;
@@ -594,26 +598,32 @@ TEST_F(ScalerLookupTest, OverrideWithANewPvLeavesTheOldPvMappedToTheSameLabel)
 
     ASSERT_TRUE(Scaler_Lookup::inst()->search_pv("PV:OVR_REPL", label, normalized, beamline));
     EXPECT_EQ(label, "US_IC");
+    EXPECT_FALSE(normalized);
 
-    label.clear();
-    EXPECT_TRUE(Scaler_Lookup::inst()->search_pv("PV:OVR_OLD", label, normalized, beamline));
+    // The superseded PV for US_IC is gone...
+    EXPECT_FALSE(Scaler_Lookup::inst()->search_pv("PV:OVR_OLD", label, normalized, beamline));
+
+    // ...but a different label in the same map survives...
+    ASSERT_TRUE(Scaler_Lookup::inst()->search_pv("PV:OVR_OTHER", label, normalized, beamline));
+    EXPECT_EQ(label, "DS_IC");
+
+    // ...and so does the same label in the time-normalized map.
+    ASSERT_TRUE(Scaler_Lookup::inst()->search_pv("PV:OVR_NORM_KEEP", label, normalized, beamline));
     EXPECT_EQ(label, "US_IC");
+    EXPECT_TRUE(normalized);
 }
 
-// BUG (src/data_struct/scaler_lookup.cpp:116-134): add_override_beamline_scaler
-// tries to drop the label's previous PV with
+// REGRESSION (fixed in src/data_struct/scaler_lookup.cpp):
+// add_override_beamline_scaler used to try to drop the label's previous PV with
 //   map.erase(scaler_label)
 // but both maps are keyed by *PV*, not by label, so the erase almost never
-// matches anything. The non-time-normalized branch additionally iterates
-// time_normalized_scaler_pv_label_map while erasing from
-// scaler_pv_label_map, so it loops over the wrong container entirely. The net
-// effect is that "override" behaves exactly like add_beamline_scaler and the
-// superseded PV keeps resolving to the overridden label.
-//
-// Suggested fix: erase by value, e.g.
-//   std::erase_if(map, [&](const auto& kv){ return kv.second == scaler_label; });
-// on the correct map, before inserting the new PV.
-TEST_F(ScalerLookupTest, DISABLED_OverrideShouldRemoveThePreviousPvForThatLabel)
+// matched anything. The non-time-normalized branch additionally iterated
+// time_normalized_scaler_pv_label_map while erasing from scaler_pv_label_map,
+// so it looped over the wrong container entirely. The net effect was that
+// "override" behaved exactly like add_beamline_scaler and the superseded PV
+// kept resolving to the overridden label.
+// It now erases by value with std::erase_if on the correct map before inserting.
+TEST_F(ScalerLookupTest, OverrideRemovesThePreviousPvForThatLabel)
 {
     Scaler_Lookup::inst()->add_beamline_scaler("OvrBugBL", "US_IC", "PV:BUG_OLD", false);
     Scaler_Lookup::inst()->add_override_beamline_scaler("OvrBugBL", "US_IC", "PV:BUG_NEW", false);
@@ -623,11 +633,12 @@ TEST_F(ScalerLookupTest, DISABLED_OverrideShouldRemoveThePreviousPvForThatLabel)
     bool normalized = true;
 
     EXPECT_TRUE(Scaler_Lookup::inst()->search_pv("PV:BUG_NEW", label, normalized, beamline));
-    // Intended: the old PV no longer maps to US_IC.
+    // The old PV no longer maps to US_IC.
     EXPECT_FALSE(Scaler_Lookup::inst()->search_pv("PV:BUG_OLD", label, normalized, beamline));
 }
 
-TEST_F(ScalerLookupTest, DISABLED_OverrideShouldRemoveThePreviousTimeNormalizedPvForThatLabel)
+// Same fix, time-normalized map.
+TEST_F(ScalerLookupTest, OverrideRemovesThePreviousTimeNormalizedPvForThatLabel)
 {
     Scaler_Lookup::inst()->add_beamline_scaler("OvrBugBL2", "SRC", "PV:BUG_NORM_OLD", true);
     Scaler_Lookup::inst()->add_override_beamline_scaler("OvrBugBL2", "SRC", "PV:BUG_NORM_NEW", true);

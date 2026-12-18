@@ -197,18 +197,75 @@ TEST(QuantStandardInit, InitWeightsStructMergesIntoExistingWeights)
     EXPECT_DOUBLE_EQ(qs.element_standard_weights.at("Cu"), 6.0);  // added
 }
 
-// Documents a real out-of-bounds read: init_weights_struct() walks element_names
-// but indexes element_weights with the same counter without checking its length.
-// With fewer weights than names it reads past the end of the weights vector.
+// init_weights_struct() used to walk element_names and index element_weights with
+// the same counter without checking its length, so with fewer weights than names it
+// read past the end of the weights vector. It now pairs the two off at
+// min(names, weights) and warns when they differ.
 // quantification_standard.cpp:129-132
-TEST(QuantStandardInit, DISABLED_FewerWeightsThanNamesMustNotReadPastTheEnd)
+TEST(QuantStandardInit, FewerWeightsThanNamesStopsAtTheShorterVector)
 {
     Quantification_Standard<double> qs;
     std::vector<std::string> names{"Fe", "Cu", "Zn"};
     std::vector<double> weights{1.0};
     qs.init_weights_struct("bad.mda", names, weights);
-    // The sane contract would be to stop at the shorter of the two.
-    EXPECT_EQ(qs.element_standard_weights.size(), 1u);
+
+    EXPECT_EQ(qs.standard_filename, "bad.mda");
+    ASSERT_EQ(qs.element_standard_weights.size(), 1u);
+    EXPECT_DOUBLE_EQ(qs.element_standard_weights.at("Fe"), 1.0);
+    EXPECT_FALSE(qs.element_standard_weights.contains("Cu"));
+    EXPECT_FALSE(qs.element_standard_weights.contains("Zn"));
+}
+
+TEST(QuantStandardInit, FewerNamesThanWeightsStopsAtTheShorterVector)
+{
+    // The other direction of the same mismatch: the extra weights have no name to
+    // go under and are dropped.
+    Quantification_Standard<double> qs;
+    std::vector<std::string> names{"Fe", "Cu"};
+    std::vector<double> weights{1.0, 2.0, 3.0, 4.0};
+    qs.init_weights_struct("bad2.mda", names, weights);
+
+    ASSERT_EQ(qs.element_standard_weights.size(), 2u);
+    EXPECT_DOUBLE_EQ(qs.element_standard_weights.at("Fe"), 1.0);
+    EXPECT_DOUBLE_EQ(qs.element_standard_weights.at("Cu"), 2.0);
+}
+
+TEST(QuantStandardInit, NoWeightsAtAllAddsNothing)
+{
+    Quantification_Standard<double> qs;
+    std::vector<std::string> names{"Fe", "Cu"};
+    std::vector<double> weights;
+    qs.init_weights_struct("none.mda", names, weights);
+
+    EXPECT_EQ(qs.standard_filename, "none.mda");
+    EXPECT_TRUE(qs.element_standard_weights.empty());
+}
+
+TEST(QuantStandardInit, EqualLengthVectorsArePairedInOrder)
+{
+    Quantification_Standard<double> qs;
+    std::vector<std::string> names{"Fe", "Cu", "Zn_L"};
+    std::vector<double> weights{1.0, 2.0, 3.0};
+    qs.init_weights_struct("good.mda", names, weights);
+
+    ASSERT_EQ(qs.element_standard_weights.size(), 3u);
+    EXPECT_DOUBLE_EQ(qs.element_standard_weights.at("Fe"), 1.0);
+    EXPECT_DOUBLE_EQ(qs.element_standard_weights.at("Cu"), 2.0);
+    EXPECT_DOUBLE_EQ(qs.element_standard_weights.at("Zn_L"), 3.0);
+}
+
+TEST(QuantStandardCtor, FewerWeightsThanNamesThroughTheVectorCtor)
+{
+    // The three-arg constructor forwards to init_weights_struct, so it inherits the
+    // same pairing rule.
+    std::vector<std::string> names{"Fe", "Cu", "Zn"};
+    std::vector<double> weights{1.0, 2.0};
+    Quantification_Standard<double> qs("short.mda", names, weights);
+
+    ASSERT_EQ(qs.element_standard_weights.size(), 2u);
+    EXPECT_DOUBLE_EQ(qs.element_standard_weights.at("Fe"), 1.0);
+    EXPECT_DOUBLE_EQ(qs.element_standard_weights.at("Cu"), 2.0);
+    EXPECT_FALSE(qs.element_standard_weights.contains("Zn"));
 }
 
 // ============================================================
