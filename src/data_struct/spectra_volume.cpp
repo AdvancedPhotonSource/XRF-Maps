@@ -49,6 +49,8 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "spectra_volume.h"
 
+#include <algorithm>
+
 namespace data_struct
 {
 
@@ -109,7 +111,10 @@ Spectra<T_real> Spectra_Volume<T_real>::integrate()
         T_real out_cnt = 0.0;
         for(size_t i = 0; i < _data_vol.size(); i++)
         {
-            for(size_t j = 0; j < _data_vol[0].size(); j++)
+            // Bound by this row's own length. A ragged volume is reachable through the
+            // public alloc_row_size(), and bounding by row 0 read past the end of any
+            // shorter row.
+            for(size_t j = 0; j < _data_vol[i].size(); j++)
             {
                 i_spectra += _data_vol[i][j];
                 elt += _data_vol[i][j].elapsed_livetime();
@@ -143,9 +148,13 @@ bool Spectra_Volume<T_real>::integrate_polar(Spectra<T_real> &lhs, Spectra<T_rea
 
     if(_data_vol.size() > 0 && _data_vol[0].size() > 0)
     {
-        lhs.resize(_data_vol[0][0].size());
-        rhs.resize(_data_vol[0][0].size());
-        
+        // setZero, not resize: Eigen's resize() leaves the storage uninitialized when the
+        // length changes, so a default-constructed (size 0) output - the natural thing for
+        // a caller to pass - would be accumulated into from garbage. resize() also leaves
+        // a same-sized buffer untouched, which silently doubled the result on a second call.
+        lhs.setZero(_data_vol[0][0].size());
+        rhs.setZero(_data_vol[0][0].size());
+
         T_real lhs_elt = 0.0;
         T_real lhs_ert = 0.0;
         T_real lhs_in_cnt = 0.0;
@@ -158,7 +167,8 @@ bool Spectra_Volume<T_real>::integrate_polar(Spectra<T_real> &lhs, Spectra<T_rea
         bool lhs_now = true;
         for(size_t i = 0; i < _data_vol.size(); i++)
         {
-            for(size_t j = 0; j < _data_vol[0].size(); j++)
+            // Bound by this row's own length; see integrate() above.
+            for(size_t j = 0; j < _data_vol[i].size(); j++)
             {
                 if(lhs_now)
                 {
@@ -235,9 +245,29 @@ void Spectra_Volume<T_real>::generate_scaler_maps(Scan_Info<T_real> &scan_info)
     scan_info.initialize_scaler_map_with_dims(STR_OCR, rows, cols, false, "cts/s");
     scan_info.initialize_scaler_map_with_dims(STR_DEAD_TIME, rows, cols, false, "%");
 
+    // initialize_scaler_map_with_dims is first-one-wins, so a map left over from an
+    // earlier, smaller scan keeps its old dimensions. The loop below then writes
+    // values(i,j) for every pixel of this volume with no bounds check (Eigen's asserts
+    // are compiled out under NDEBUG) and would run off the end. These five maps are
+    // owned and fully rewritten here, so resizing them is safe.
+    for (const std::string& scaler_name : {STR_ELT, STR_ERT, STR_ICR, STR_OCR, STR_DEAD_TIME})
+    {
+        auto& map_ptr = scan_info.scaler_maps[scaler_name];
+        if (map_ptr != nullptr
+            && (map_ptr->values.rows() != (Eigen::Index)rows || map_ptr->values.cols() != (Eigen::Index)cols))
+        {
+            map_ptr->values.setZero(rows, cols);
+        }
+    }
+
     for (size_t i = 0; i < _data_vol.size(); i++)
     {
-        for (size_t j = 0; j < cols; j++)
+        // Bound by this row's own length, as integrate() does. `cols` comes from row 0,
+        // so a ragged volume (reachable via the public alloc_row_size()) would read past
+        // the end of any shorter row. Columns a short row does not have keep the zero the
+        // map was initialised with.
+        const size_t row_cols = std::min(cols, _data_vol[i].size());
+        for (size_t j = 0; j < row_cols; j++)
         {
             scan_info.scaler_maps[STR_ELT]->values(i, j) = _data_vol[i][j].elapsed_livetime();
             scan_info.scaler_maps[STR_ERT]->values(i, j) = _data_vol[i][j].elapsed_realtime();

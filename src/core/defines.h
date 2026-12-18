@@ -48,16 +48,13 @@ POSSIBILITY OF SUCH DAMAGE.
 #define __XRF_DEFINES__
 
 #include <chrono>
+#include <ctime>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
+#include <sstream>
 #include <string>
-
-static std::time_t now_c;
-#define logit now_c=std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());std::cout<<std::put_time(std::localtime(&now_c),"[%F_%T]\t")<<__FILE__<<"::"<<__FUNCTION__<<"():"<<__LINE__<<"\t"
-#define logit_s std::cout
-#define logE logit<<"\033[1;31mError: \033[0;m"
-#define logW logit<<"\033[1;33mWarning: \033[0;m"
-#define logI logit<<"Info: "
+#include <vector>
 
 #if defined _WIN32 || defined __CYGWIN__
   #pragma warning( disable : 4251 4127 4996 4505 4244 )
@@ -97,6 +94,127 @@ static std::time_t now_c;
 #define TEMPLATE_CLASS_DLL_EXPORT template class DLL_EXPORT
 #define TEMPLATE_STRUCT_DLL_EXPORT template struct DLL_EXPORT
 #endif
+
+// A log statement builds its line in a local buffer and writes it once, under
+// one lock, when the temporary dies at the end of the full expression.
+//
+// This replaces a macro that expanded to
+//     now_c = ...; std::cout << std::put_time(std::localtime(&now_c), ...)
+// which had four problems, all fixed here:
+//  - std::localtime returns a pointer into a process wide static std::tm that
+//    another thread could overwrite while put_time was still reading it. Every
+//    thread pool worker logs, and the GAUSS_TAILS path logs once per pixel.
+//  - now_c was a shared mutable written by every log statement in the
+//    translation unit.
+//  - a line was a chain of separate operator<< calls on std::cout, so output
+//    from different threads interleaved mid line.
+//  - it expanded to two statements, so `if (x) logI << "...";` guarded only the
+//    assignment and logged unconditionally.
+namespace logging
+{
+
+inline std::mutex& log_mutex()
+{
+    static std::mutex instance;
+    return instance;
+}
+
+// Error tracking for the process exit code.
+//
+// Every logE line is recorded here as well as printed. main() reprints them as a
+// summary at the end and returns the count as the exit status, so a run that logged
+// errors but still finished cannot look successful to a caller or a batch script.
+//
+// These live in error_log.cpp inside libxrf_fit rather than being inline, deliberately:
+// libxrf_io and libxrf_fit are shared libraries, and a function local static in an
+// inline function is duplicated per module on Windows. Errors logged inside the
+// libraries have to land in the same counter main() reads.
+
+/// Records one finished error line. Called with log_mutex() already held.
+DLL_EXPORT void record_error_line(const std::string& line);
+
+/// Total errors logged, including any dropped from the stored list once it is full.
+DLL_EXPORT size_t error_count();
+
+/// The stored error lines, capped at max_stored_errors().
+DLL_EXPORT std::vector<std::string> error_lines();
+
+/// Cap on how many lines are kept for the summary. Counting is never capped.
+DLL_EXPORT size_t max_stored_errors();
+
+/// Resets the counter and the stored lines. Used by tests.
+DLL_EXPORT void clear_errors();
+
+/// Prints the error summary to stdout (nothing when there were none) and returns the
+/// value main() should exit with: 0 for a clean run, otherwise the error count clamped
+/// into 1..255 so it survives the POSIX & 0xFF truncation of an exit status.
+DLL_EXPORT int report_error_summary();
+
+class Log_Line
+{
+public:
+    Log_Line(const char* level, const char* file, const char* func, int line, bool is_error = false)
+        : _is_error(is_error)
+    {
+        const std::time_t now_c = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+        std::tm tm_buf{};
+#if defined _WIN32 || defined __CYGWIN__
+        localtime_s(&tm_buf, &now_c);
+#else
+        localtime_r(&now_c, &tm_buf);
+#endif
+        // put_time against our own tm, not the shared one localtime() hands out.
+        _stream << std::put_time(&tm_buf, "[%F_%T]\t") << file << "::" << func << "():" << line << "\t" << level;
+    }
+
+    // Formatting happens in the constructor and in operator<<, outside the lock.
+    // The lock covers only the single write of the finished line.
+    ~Log_Line()
+    {
+        std::lock_guard<std::mutex> lock(log_mutex());
+        const std::string line = _stream.str();
+        std::cout << line;
+        if (_is_error)
+        {
+            // Under the same lock as the write, so the recorded order matches the
+            // printed order even with every thread pool worker logging.
+            record_error_line(line);
+        }
+    }
+
+    Log_Line(const Log_Line&) = delete;
+    Log_Line& operator=(const Log_Line&) = delete;
+
+    template<typename T>
+    Log_Line& operator<<(const T& value)
+    {
+        _stream << value;
+        return *this;
+    }
+
+    // std::endl, std::flush - these are templates, so the overload above cannot
+    // deduce them from the overload set.
+    Log_Line& operator<<(std::ostream& (*manip)(std::ostream&))
+    {
+        _stream << manip;
+        return *this;
+    }
+
+private:
+    std::ostringstream _stream;
+    bool _is_error;
+};
+
+} // namespace logging
+
+// Kept so any out of tree caller using the bare prefix still compiles; nothing
+// in XRF-Maps or uProbeX uses it.
+#define logit logging::Log_Line("", __FILE__, __FUNCTION__, __LINE__)
+#define logit_s std::cout
+#define logE logging::Log_Line("\033[1;31mError: \033[0;m", __FILE__, __FUNCTION__, __LINE__, true)
+#define logW logging::Log_Line("\033[1;33mWarning: \033[0;m", __FILE__, __FUNCTION__, __LINE__)
+#define logI logging::Log_Line("Info: ", __FILE__, __FUNCTION__, __LINE__)
+
 
 template<typename T_real>
 T_real parse_input_real(std::string value)

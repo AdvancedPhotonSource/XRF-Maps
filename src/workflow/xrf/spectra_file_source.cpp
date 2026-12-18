@@ -258,6 +258,10 @@ void Spectra_File_Source<T_real>::run()
             continue;
         }
 
+		// let a subclass flush anything it accumulated over the whole scan before the
+		// end-of-dataset sentinel goes out
+		on_dataset_complete();
+
 		//send end of file stream block
 		data_struct::Stream_Block_Ptr<T_real> end_block = std::make_shared<data_struct::Stream_Block<T_real> >(-1, (size_t)-1, (size_t)-1, (size_t)-1, (size_t)-1);
 		end_block->dataset_directory = _current_dataset_directory;

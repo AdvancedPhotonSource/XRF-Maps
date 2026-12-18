@@ -114,6 +114,12 @@ void help()
 {
     logit_s<<"Help: \n";
     logit_s<<"Usage: xrf_maps [Options] --dir [dataset directory] \n\n";
+    logit_s<<"Exit status: the number of errors that were logged during the run, or 0 when there\n";
+    logit_s<<"             were none. Every logged error is reprinted as a summary at the end.\n";
+    logit_s<<"             The value is capped at 125 so it cannot be confused with a shell error\n";
+    logit_s<<"             (126, 127) or a signal (128+N); the summary states the true count.\n";
+    logit_s<<"             Note some expected fallbacks are still logged as errors, so a healthy\n";
+    logit_s<<"             run can report a non-zero count.\n\n";
     logit_s<<"Options: \n";
     logit_s<<"--nthreads : <int> number of threads to use (default is all system threads) \n";
     logit_s<<"--quantify-with : <standard.txt> File to use as quantification standard \n";
@@ -132,6 +138,10 @@ void help()
 	logit_s << "--update-amps <us_amp>,<ds_amp>: Updates upstream and downstream amps if they changed inbetween scans.\n";
 	logit_s << "--update-quant-amps <us_amp>,<ds_amp>: Updates upstream and downstream amps for quantification if they changed inbetween scans.\n";
     logit_s<<"--quick-and-dirty : Integrate the detector range into 1 spectra.\n";
+    logit_s<<"--force-new-file : Always write a new .h5 output file instead of opening and modifying an\n";
+    logit_s<<"                   existing one. Without this, a dataset that was already analyzed is\n";
+    logit_s<<"                   reopened and updated in place. The existing file is deleted and\n";
+    logit_s<<"                   rewritten, so anything in it that this run does not produce is lost.\n";
     logit_s<<"--use-xraylib : Take all x-ray properties from xraylib instead of reference/xrf_library.csv\n";
     logit_s<<"                and reference/henke.xdr (must compile with -DBUILD_WITH_XRAYLIB=ON) \n";
 //	logit_s<< "--mem-limit <limit> : Limit the memory usage. Append M for megabytes or G for gigabytes\n";
@@ -1105,11 +1115,13 @@ int run_generate_statistics(Command_Line_Parser& clp)
 
 // ----------------------------------------------------------------------------
 
-int main(int argc, char* argv[])
+// The real body. Wrapped by main() below so that every one of its exit paths goes
+// through the error summary and exit code logic in one place.
+int run_main(int argc, char* argv[])
 {
     try
     {
-    
+
     logI << "Version: " << GIT_COMMIT_TAG << " Git Hash: " << GIT_COMMIT_HASH << "\n";
     std::string whole_command_line = "";
     for (int i = 0; i < argc; i++)
@@ -1124,6 +1136,13 @@ int main(int argc, char* argv[])
     {
         help();
         return 0;
+    }
+
+    // Set before any dispatch below so every path that writes an analyzed .h5 honors it.
+    if (clp.option_exists("--force-new-file"))
+    {
+        logI << "--force-new-file : existing analyzed .h5 output will be replaced, not updated in place.\n";
+        io::file::HDF5_IO::inst()->set_always_force_new_file(true);
     }
 
     const bool stats_only = clp.option_exists("--generate-stats") &&
@@ -1269,4 +1288,25 @@ int main(int argc, char* argv[])
         return -1;
     }
 
+}
+
+// ----------------------------------------------------------------------------
+
+int main(int argc, char* argv[])
+{
+    const int result = run_main(argc, argv);
+
+    // Reprints every logged error as a summary and reports how many there were. A run
+    // that kept going after errors still has to fail loudly for a caller or a batch
+    // script, so the error count wins over run_main's own result.
+    const int error_exit = logging::report_error_summary();
+    if (error_exit != 0)
+    {
+        return error_exit;
+    }
+
+    // No errors were logged. Normally 0, but preserve a non-zero result in case some
+    // path ever fails without logging - turning that into success would be worse than
+    // not matching the "no errors means 0" rule exactly.
+    return result;
 }

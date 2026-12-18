@@ -5403,7 +5403,7 @@ public:
     */
 
     template<typename T_real>
-    bool load_quantification_scalers_analyzed_h5(std::string path, data_struct::Params_Override<T_real> *override_values)
+    bool load_quantification_scalers_analyzed_h5(std::string path, data_struct::Params_Override<T_real> *override_values, data_struct::Amp_Sensitivity<T_real>* out_amp_sens = nullptr)
     {
         std::lock_guard<std::mutex> lock(_mutex);
 
@@ -5535,6 +5535,26 @@ public:
             override_values->DS_IC = scalers_map.at(STR_DS_IC).sum() / scalers_map.at(STR_DS_IC).size();
         }
 
+        // This file is a standard's own analyzed h5, so its amplifier sensitivities
+        // describe the standard's scan. Prefer a Quantification/Standard<N> copy when
+        // the file already carries one, otherwise fall back to the top level scalers
+        // the dataset was saved with.
+        if (out_amp_sens != nullptr)
+        {
+            const std::string top_level = "/MAPS/" + STR_SCALERS + "/";
+            const std::string std0 = "/MAPS/Quantification/Standard0/" + STR_SCALERS + "/";
+            const std::string std1 = "/MAPS/Quantification/Standard1/" + STR_SCALERS + "/";
+
+            for (const auto& base : { std0, std1, top_level })
+            {
+                bool got_us = _load_amp_pair<T_real>(file_id, close_map, base + STR_US_AMP_NUM, base + STR_US_AMP_UNIT, out_amp_sens->us_num, out_amp_sens->us_unit);
+                bool got_ds = _load_amp_pair<T_real>(file_id, close_map, base + STR_DS_AMP_NUM, base + STR_DS_AMP_UNIT, out_amp_sens->ds_num, out_amp_sens->ds_unit);
+                if (got_us || got_ds)
+                {
+                    break;
+                }
+            }
+        }
 
         _close_h5_objects(close_map);
 
@@ -5782,6 +5802,17 @@ public:
                         }
                     }
                 }
+            }
+
+            // read this standard's own amplifier sensitivities. Unlike the ion
+            // chambers these do not feed update_element_quants; they are carried on
+            // the standard so a re-save reproduces them. Absent for standards whose
+            // scan recorded no amp pvs.
+            {
+                std::string amp_base = "/MAPS/Quantification/Standard" + std::to_string(i) + "/" + STR_SCALERS + "/";
+                Amp_Sensitivity<T_real>& q_amps = detector->quantification_standards[std_name].amp_sens;
+                _load_amp_pair<T_real>(file_id, close_map, amp_base + STR_US_AMP_NUM, amp_base + STR_US_AMP_UNIT, q_amps.us_num, q_amps.us_unit);
+                _load_amp_pair<T_real>(file_id, close_map, amp_base + STR_DS_AMP_NUM, amp_base + STR_DS_AMP_UNIT, q_amps.ds_num, q_amps.ds_unit);
             }
         }
 
@@ -6076,7 +6107,9 @@ public:
             _close_h5_objects(close_map);
             return false;
         }
-        detector->fit_params_override_dict.us_amp_sens_unit = std::string(tmp_char, 255);
+        // the hdf5 string is NUL padded to its full width; stop at the first NUL
+        // or the unit compares unequal to "nA/V" and reads back as unknown
+        detector->fit_params_override_dict.us_amp_sens_unit = std::string(tmp_char);
         detector->fit_params_override_dict.us_amp_sens_unit.erase(std::remove_if(detector->fit_params_override_dict.us_amp_sens_unit.begin(), detector->fit_params_override_dict.us_amp_sens_unit.end(), ::isspace), detector->fit_params_override_dict.us_amp_sens_unit.end());
 
 
@@ -6124,7 +6157,9 @@ public:
             _close_h5_objects(close_map);
             return false;
         }
-        detector->fit_params_override_dict.ds_amp_sens_unit = std::string(tmp_char,255);
+        // the hdf5 string is NUL padded to its full width; stop at the first NUL
+        // or the unit compares unequal to "nA/V" and reads back as unknown
+        detector->fit_params_override_dict.ds_amp_sens_unit = std::string(tmp_char);
         detector->fit_params_override_dict.ds_amp_sens_unit.erase(std::remove_if(detector->fit_params_override_dict.ds_amp_sens_unit.begin(), detector->fit_params_override_dict.ds_amp_sens_unit.end(), ::isspace), detector->fit_params_override_dict.ds_amp_sens_unit.end());
 
 
@@ -7249,6 +7284,15 @@ public:
 
     const std::string& get_filename() { return _cur_filename; }
 
+    /// Process wide "--force-new-file" policy. When set, every save sequence that would
+    /// have reopened an existing analyzed .h5 to modify it in place instead deletes it
+    /// and writes a fresh one. Opening a file purely to add to output this same run has
+    /// already written (start_save_seq with open_file_only) is deliberately exempt - see
+    /// start_save_seq().
+    void set_always_force_new_file(bool val) { _always_force_new_file = val; }
+
+    bool get_always_force_new_file() const { return _always_force_new_file; }
+
     bool copy_to_raw_grp(const std::string filename, const std::string src_path);
 
     //-----------------------------------------------------------------------------
@@ -8330,6 +8374,19 @@ public:
                     logE << "failed to write " << STR_DS_IC << "\n";
                 }
 
+                //save us_amp / ds_amp for this standard's own scan. Skipped entirely
+                //when the standard's file carried no amp pvs, so that a reader can tell
+                //"not recorded" from a genuine sensitivity.
+                const data_struct::Amp_Sensitivity<T_real>& q_amps = quant_itr.second.amp_sens;
+                if (q_amps.has_us_num() || q_amps.has_ds_num())
+                {
+                    if (false == _save_amps(scalers_grp_id, q_amps.us_num, q_amps.us_unit, q_amps.ds_num, q_amps.ds_unit))
+                    {
+                        logE << "failed to write " << STR_US_AMP << " / " << STR_DS_AMP
+                             << " for standard " << quant_itr.second.standard_filename << "\n";
+                    }
+                }
+
                 //save real_time
                 T_real save_val = quant_itr.second.integrated_spectra.elapsed_realtime();
                 if (false == _open_h5_dataset<T_real>(STR_ELAPSED_REAL_TIME, q_int_spec_grp_id, 1, count, count, dset_id, dataspace_id))
@@ -8875,34 +8932,26 @@ public:
 
         if (params_override != nullptr)
         {
-            // if us_amps is not set in override file, search for it in extra_pvs
-            if (params_override->us_amp_sens_num == -1 || params_override->ds_amp_sens_num == -1)
+            // For any amp sensitivity the override file did not specify, fall back to
+            // the value the dataset reader recovered from the scan's own extra_pvs.
+            // The reader has to capture these while the original PV name is still
+            // available, since it rewrites extra_pvs names to their scaler labels and
+            // Scaler_Lookup is keyed on the PV, not the label.
+            if (scan_info.amp_sens.has_us_num() && params_override->us_amp_sens_num_set == false)
             {
-                std::string label = "";
-                std::string beamline = "";
-                bool is_time_normalized = false;
-                for (auto& itr : scan_info.extra_pvs)
-                {
-                    if (data_struct::Scaler_Lookup::inst()->search_pv(itr.name, label, is_time_normalized, beamline))
-                    {
-                        if (label == STR_US_AMP_NUM_UPPR)
-                        {
-                            params_override->us_amp_sens_num = parse_input_real<T_real>(itr.value);
-                        }
-                        else if (label == STR_US_AMP_UNIT_UPPR)
-                        {
-                            params_override->us_amp_sens_unit = itr.value;
-                        }
-                        if (label == STR_DS_AMP_NUM_UPPR)
-                        {
-                            params_override->ds_amp_sens_num = parse_input_real<T_real>(itr.value);
-                        }
-                        else if (label == STR_DS_AMP_UNIT_UPPR)
-                        {
-                            params_override->ds_amp_sens_unit = itr.value;
-                        }
-                    }
-                }
+                params_override->us_amp_sens_num = scan_info.amp_sens.us_num;
+            }
+            if (scan_info.amp_sens.has_us_unit() && params_override->us_amp_sens_unit_set == false)
+            {
+                params_override->us_amp_sens_unit = scan_info.amp_sens.us_unit;
+            }
+            if (scan_info.amp_sens.has_ds_num() && params_override->ds_amp_sens_num_set == false)
+            {
+                params_override->ds_amp_sens_num = scan_info.amp_sens.ds_num;
+            }
+            if (scan_info.amp_sens.has_ds_unit() && params_override->ds_amp_sens_unit_set == false)
+            {
+                params_override->ds_amp_sens_unit = scan_info.amp_sens.ds_unit;
             }
 
             if (!_save_scalers(maps_grp_id, scan_info.scaler_maps, params_override->us_amp_sens_num, params_override->us_amp_sens_unit, params_override->ds_amp_sens_num, params_override->ds_amp_sens_unit)) return false;
@@ -11097,6 +11146,71 @@ private:
     
     //-----------------------------------------------------------------------------
 
+    // Read one amplifier sensitivity pair (<..>_amp_num / <..>_amp_unit) written by
+    // _save_amps. Both datasets are optional: a scan that carried no amp pvs has
+    // neither, in which case out_num / out_unit are left as they were and this
+    // returns false. Used to round-trip a quantification standard's own amp
+    // settings out of an already-analyzed file.
+    template<typename T_real>
+    bool _load_amp_pair(hid_t file_id,
+                        std::stack<std::pair<hid_t, H5_OBJECTS> >& close_map,
+                        const std::string& num_path,
+                        const std::string& unit_path,
+                        T_real& out_num,
+                        std::string& out_unit)
+    {
+        hid_t amp_id = -1;
+        bool found = false;
+
+        hsize_t scalar_count[1] = { 1 };
+        hid_t scalar_space = H5Screate_simple(1, scalar_count, nullptr);
+        if (scalar_space < 0)
+        {
+            return false;
+        }
+        close_map.push({ scalar_space, H5O_DATASPACE });
+
+        if (_open_h5_object(amp_id, H5O_DATASET, close_map, num_path, file_id, false, false))
+        {
+            hid_t amp_space = H5Dget_space(amp_id);
+            close_map.push({ amp_space, H5O_DATASPACE });
+            if (H5Sget_simple_extent_npoints(amp_space) == 1)
+            {
+                T_real tmp_num = (T_real)0.0;
+                if (_read_h5d<T_real>(amp_id, scalar_space, amp_space, H5P_DEFAULT, (void*)&tmp_num) > -1)
+                {
+                    out_num = tmp_num;
+                    found = true;
+                }
+            }
+        }
+
+        if (_open_h5_object(amp_id, H5O_DATASET, close_map, unit_path, file_id, false, false))
+        {
+            hid_t amp_space = H5Dget_space(amp_id);
+            close_map.push({ amp_space, H5O_DATASPACE });
+            if (H5Sget_simple_extent_npoints(amp_space) == 1)
+            {
+                char tmp_char[256] = { 0 };
+                hid_t string_memtype = H5Tcopy(H5T_C_S1);
+                H5Tset_size(string_memtype, sizeof(tmp_char) - 1);
+                close_map.push({ string_memtype, H5O_DATATYPE });
+                if (H5Dread(amp_id, string_memtype, scalar_space, amp_space, H5P_DEFAULT, tmp_char) >= 0)
+                {
+                    std::string tmp_unit(tmp_char, sizeof(tmp_char) - 1);
+                    tmp_unit.erase(std::remove_if(tmp_unit.begin(), tmp_unit.end(), ::isspace), tmp_unit.end());
+                    tmp_unit.erase(std::find(tmp_unit.begin(), tmp_unit.end(), '\0'), tmp_unit.end());
+                    out_unit = tmp_unit;
+                    found = true;
+                }
+            }
+        }
+
+        return found;
+    }
+
+    //-----------------------------------------------------------------------------
+
     template<typename T_real>
     bool _save_amps(hid_t scalers_grp_id, T_real us_amp_sens_num_val, std::string us_amp_sens_unit_val, T_real ds_amp_sens_num_val, std::string ds_amp_sens_unit_val)
     {
@@ -11205,7 +11319,15 @@ private:
     void _add_extra_pvs(hid_t file_id, std::string group_name);
 
     bool _add_exchange_meta(hid_t file_id, std::string exchange_idx, std::string fits_link, std::string normalize_scaler);
-	
+
+    // Ratio correcting for the quantification standard having run at a different
+    // amplifier sensitivity than this dataset, for the ion chamber named by
+    // lower_norm_scaler ("ds_ic" / "us_ic"). Both settings are read back out of the
+    // file itself. Returns 1.0 when they match, for any other scaler, or when
+    // either side was not recorded.
+    double _amp_norm_factor(hid_t file_id, const std::string& lower_norm_scaler);
+
+
     bool _open_h5_object(hid_t &id, H5_OBJECTS obj, std::stack<std::pair<hid_t, H5_OBJECTS> > &close_map, std::string s1, hid_t id2, bool log_error=true, bool close_on_fail=true);
     bool _open_or_create_group(const std::string name, hid_t parent_id, hid_t& out_id, bool log_error = true, bool close_on_fail = true);
     bool _create_memory_space(int rank, const hsize_t* count, hid_t& out_id);
@@ -11274,6 +11396,8 @@ private:
 
     hid_t _cur_file_id;
     std::string _cur_filename;
+    /// --force-new-file : see set_always_force_new_file()
+    bool _always_force_new_file = false;
     std::stack<std::pair<hid_t, H5_OBJECTS> > _global_close_map;
 
 };

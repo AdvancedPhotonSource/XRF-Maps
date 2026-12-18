@@ -51,6 +51,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #define CSV_IO_H
 
 #include <fstream>
+#include <cmath>
+#include <algorithm>
 
 #include "data_struct/spectra.h"
 #include "data_struct/element_info.h"
@@ -316,6 +318,8 @@ namespace csv
         {
 
             file_stream << "spec_name, e_offset, e_linear, e_quadratic, fwhm_offset, fwhm_fanoprime, coherent_sct_energy, coherent_sct_amplitude, compton_angle, compton_fwhm_corr, compton_amplitude, compton_f_step, compton_f_tail, compton_gamma, compton_hi_f_tail, compton_hi_gamma, snip_width, si_escape, ge_escape, linear, pileup, pileup, pileup, pileup, pileup, pileup, pileup, pileup, pileup, f_step_offset, f_step_linear, f_step_quadratic, f_tail_offset, f_tail_linear, f_tail_quadratic, gamma_offset, gamma_linear, gamma_quadratic, kb_f_tail_offset, kb_f_tail_linear, kb_f_tail_quadratic, Na, Mg, Al, Si, P, S, Cl, Ar, K, Ca, Sc, Ti, V, Cr, Mn, Fe, Co, Ni, Cu, Zn, Ga, Ge, As, Se, Br, Kr, Rb, Sr, Y, Zr, Nb, Mo, Tc, Ru, Rh, Pd, Ag, Cd, In, Sn, Sb, Te, I, dummy, dummy, Mo_L, Tc_L, Ru_L, Rh_L, Pd_L, Ag_L, Cd_L, In_L, Sn_L, Sb_L, Te_L, I_L, Xe_L, , Cs_L, Ba_L, La_L, Ce_L, Pr_L, Nd_L, Pm_L, Sm_L, Eu_L, Gd_L, Tb_L, Dy_L, Br_L, Er_L, Tm_L, Yb_L, Lu_L, Hf_L, Ta_L, W_L, Re_L, Os_L, Ir_L, Pt_L, Au_L, Hg_L, Tl_L, Pb_L, Bi_L, Po_L, At_L, Rn_L, Ho_L, Ac_L, Th_L, Pa_L, U_L, Np_L, Pu_L, Zr_L, Au_M, Pb_M, U_M, Hg_M, Pt_M, Os_M, Bi_M, dummy, dummy, real_time, live_time, SRcurrent, us_IC, ds_IC, total_counts, status, niter, total_perror, abs_error, relative_error, roi_areas, roi_pixels, US_num, US_unit, US_sensfactor, DS_num, DS_unit, DS_sensfactor, perror_Na, perror_Mg, perror_Al, perror_Si, perror_P, perror_S, perror_Cl, perror_Ar, perror_K, perror_Ca, perror_Sc, perror_Ti, perror_V, perror_Cr, perror_Mn, perror_Fe, perror_Co, perror_Ni, perror_Cu, perror_Zn, perror_Ga, perror_Ge, perror_As, perror_Se, perror_Br, perror_Kr, perror_Rb, perror_Sr, perror_Y, perror_Zr, perror_Nb, perror_Mo, perror_Tc, perror_Ru, perror_Rh, perror_Pd, perror_Ag, perror_Cd, perror_In, perror_Sn, perror_Sb, perror_Te, perror_I, perror_dummy, perror_dummy, perror_Mo_L, perror_Tc_L, perror_Ru_L, perror_Rh_L, perror_Pd_L, perror_Ag_L, perror_Cd_L, perror_In_L, perror_Sn_L, perror_Sb_L, perror_Te_L, perror_I_L, perror_Xe_L, , perror_Cs_L, perror_Ba_L, perror_La_L, perror_Ce_L, perror_Pr_L, perror_Nd_L, perror_Pm_L, perror_Sm_L, perror_Eu_L, perror_Gd_L, perror_Tb_L, perror_Dy_L, perror_Br_L, perror_Er_L, perror_Tm_L, perror_Yb_L, perror_Lu_L, perror_Hf_L, perror_Ta_L, perror_W_L, perror_Re_L, perror_Os_L, perror_Ir_L, perror_Pt_L, perror_Au_L, perror_Hg_L, perror_Tl_L, perror_Pb_L, perror_Bi_L, perror_Po_L, perror_At_L, perror_Rn_L, perror_Ho_L, perror_Ac_L, perror_Th_L, perror_Pa_L, perror_U_L, perror_Np_L, perror_Pu_L, perror_Zr_L, perror_Au_M, perror_Pb_M, perror_U_M, perror_Hg_M, perror_Pt_M, perror_Os_M, perror_Bi_M, perror_dummy, perror_dummy, chisquare, chisqred, gen_pars_at_bndry, ele_pars_at_bndry, free_pars,\n";
+            try
+            {
             for (const auto& itr : roi_files_fits_map)
             {
                 file_stream << itr.first << "," << itr.second.at(STR_ENERGY_OFFSET).value << "," << itr.second.at(STR_ENERGY_SLOPE).value << "," << itr.second.at(STR_ENERGY_QUADRATIC).value << "," << itr.second.at(STR_FWHM_OFFSET).value
@@ -370,6 +374,17 @@ namespace csv
 
                 file_stream << "\n";
             }
+            }
+            catch (const std::out_of_range& e)
+            {
+                // The 28 model parameters above are read with Fit_Parameters::at(), which
+                // throws when one is absent. Every other entry point in this file reports
+                // failure by returning false, so do the same here instead of propagating
+                // an exception and leaving a half-written file behind.
+                logE << "Missing fit parameter while writing " << path << " : " << e.what() << "\n";
+                file_stream.close();
+                return false;
+            }
 
             file_stream.close();
         }
@@ -405,6 +420,37 @@ namespace csv
             return false;
         }
 
+        // The calibration curves below were built from the standards' ion chamber
+        // counts, while each row divides by its own dataset's ion chamber counts.
+        // Those counts are amplifier output, so when the standard and the dataset ran
+        // at different sensitivities the two do not cancel and the quantified values
+        // come out scaled by (standard A/V) / (dataset A/V). Capture the standards'
+        // setting here so the rows can correct for it.
+        // Only meaningful if every standard used the same setting; otherwise there is
+        // no single factor to apply and the correction is skipped.
+        data_struct::Amp_Sensitivity<T_real> std_amps;
+        bool std_amps_consistent = true;
+        bool first_std = true;
+        for (const auto& itr : detector->quantification_standards)
+        {
+            if (first_std)
+            {
+                std_amps = itr.second.amp_sens;
+                first_std = false;
+            }
+            else if (std_amps != itr.second.amp_sens)
+            {
+                std_amps_consistent = false;
+            }
+        }
+        if (false == std_amps_consistent)
+        {
+            logW << "Quantification standards do not agree on amplifier sensitivity; "
+                 << "skipping the standard-vs-dataset amp correction in " << path << "\n";
+        }
+        const T_real std_us_apv = std_amps_consistent ? std_amps.us_amps_per_volt() : (T_real)-1.0;
+        const T_real std_ds_apv = std_amps_consistent ? std_amps.ds_amps_per_volt() : (T_real)-1.0;
+
         std::ofstream file_stream(path);
         if (file_stream.is_open())
         {
@@ -418,8 +464,10 @@ namespace csv
                 file_stream << " US_IC[cts/s]:, " << itr.second.US_IC << "\n";
                 file_stream << " US_FM[cts/s]:, " << itr.second.US_FM << "\n";
                 file_stream << " DS_IC[cts/s]:, " << itr.second.DS_IC << "\n";
-                file_stream << " US_AMPS[num,unit]:, " << detector->fit_params_override_dict.us_amp_sens_num << ","<< detector->fit_params_override_dict.us_amp_sens_unit << "\n";
-                file_stream << " DS_AMPS[num,unit]:, " << detector->fit_params_override_dict.ds_amp_sens_num << "," << detector->fit_params_override_dict.ds_amp_sens_unit << "\n";
+                // the standard's own amplifier settings, which can differ from the
+                // dataset's; the element values below are corrected for that difference
+                file_stream << " US_AMPS[num,unit]:, " << itr.second.amp_sens.us_num << "," << itr.second.amp_sens.us_unit << "\n";
+                file_stream << " DS_AMPS[num,unit]:, " << itr.second.amp_sens.ds_num << "," << itr.second.amp_sens.ds_unit << "\n";
                 file_stream << "\n\n";
             }
             file_stream << "beryllium_window_thickness : " << detector->beryllium_window_thickness << "\n";
@@ -489,8 +537,6 @@ namespace csv
                         T_real ds_ic = 1.0e-10;
                         T_real real_time = 1.0e-10;
                         T_real live_time = 1.0e-10;
-                        T_real us_sensfactor = 1.0e-10;
-                        T_real ds_sensfactor = 1.0e-10;
                         if (itr.second.contains("roi_pixels"))
                         {
                             roi_pixels = itr.second.at("roi_pixels").value;
@@ -519,22 +565,48 @@ namespace csv
                         {
                             live_time = itr.second.at("live_time").value;
                         }
-                        if (itr.second.contains("US_sensfactor"))
+                        // Correct for the standard having run at a different amplifier
+                        // sensitivity than this row's dataset. Each row carries its own
+                        // dataset's setting (US_num/US_unit written during roi processing),
+                        // so a csv covering several datasets gets a per row factor.
+                        // Stays 1.0 when the settings match or either side is unknown.
+                        T_real us_amp_factor = (T_real)1.0;
+                        T_real ds_amp_factor = (T_real)1.0;
+                        if (itr.second.contains("US_num") && itr.second.contains("US_unit") && std_us_apv > (T_real)0.0)
                         {
-                            us_sensfactor = itr.second.at("US_sensfactor").value;
+                            T_real ds_us_apv = data_struct::amp_sens_to_amps_per_volt_idx<T_real>(
+                                itr.second.at("US_num").value, (int)std::lround(itr.second.at("US_unit").value));
+                            if (ds_us_apv > (T_real)0.0)
+                            {
+                                us_amp_factor = std_us_apv / ds_us_apv;
+                            }
                         }
-                        if (itr.second.contains("DS_sensfactor"))
+                        if (itr.second.contains("DS_num") && itr.second.contains("DS_unit") && std_ds_apv > (T_real)0.0)
                         {
-                            ds_sensfactor = itr.second.at("DS_sensfactor").value;
+                            T_real ds_ds_apv = data_struct::amp_sens_to_amps_per_volt_idx<T_real>(
+                                itr.second.at("DS_num").value, (int)std::lround(itr.second.at("DS_unit").value));
+                            if (ds_ds_apv > (T_real)0.0)
+                            {
+                                ds_amp_factor = std_ds_apv / ds_ds_apv;
+                            }
                         }
-
-
+                        // only the ion chamber actually being normalized by is corrected;
+                        // SR_CURRENT and "Counts Per Sec" do not come through these amps
+                        T_real amp_factor = (T_real)1.0;
+                        if (n_itr.second == STR_US_IC)
+                        {
+                            amp_factor = us_amp_factor;
+                        }
+                        else if (n_itr.second == STR_DS_IC)
+                        {
+                            amp_factor = ds_amp_factor;
+                        }
 
                         file_stream << itr.first << ",";
                         file_stream << ds_ic << ","; // ds_ic
-                        file_stream << ds_sensfactor << ","; // ds_IC_amp_factor //  file_stream << translate_sens_unit<T_real>(int(itr.second.at(e_itr).value)) << ",";
+                        file_stream << ds_amp_factor << ","; // ds_IC_amp_factor: standard/dataset sensitivity ratio
                         file_stream << us_ic << ","; // us_ic
-                        file_stream << us_sensfactor << ","; // us_IC_amp_factor //  file_stream << translate_sens_unit<T_real>(int(itr.second.at(e_itr).value)) << ",";
+                        file_stream << us_amp_factor << ","; // us_IC_amp_factor: standard/dataset sensitivity ratio
                         file_stream << live_time << ","; // live_time
                         file_stream << real_time << ","; // real_time
                         file_stream << roi_pixels << ","; // roi_pixels
@@ -564,7 +636,7 @@ namespace csv
                                         e_cal_val = m_calib_curve->at(idx).calib_curve_val;
                                     }
                                 }
-                                T_real val = itr.second.at(e_itr).value / normalizer / e_cal_val;
+                                T_real val = itr.second.at(e_itr).value / normalizer / e_cal_val * amp_factor;
                                 file_stream << val << ",";
                             }
                             else
@@ -878,6 +950,22 @@ namespace csv
                 //if( std::stoi(value) > 0)
                 if (!value.empty() && value[0] >= 48 && value[0] <= 57) // 0 - 9
                 {
+                    // Reject a short line before touching the element. Every column below
+                    // is read with getline into the same `value`, and getline does NOT
+                    // clear its target when the stream has already failed ([string.io]),
+                    // so once the line ran out of columns each remaining field silently
+                    // re-used the last one that parsed. A data row is exactly
+                    // ELEMENT_INFO_FIELD_COUNT comma separated fields: Z, name, and 88
+                    // values.
+                    constexpr size_t ELEMENT_INFO_FIELD_COUNT = 90;
+                    const size_t field_count = (size_t)std::count(line.begin(), line.end(), ',') + 1;
+                    if (field_count < ELEMENT_INFO_FIELD_COUNT)
+                    {
+                        logE << "Element information line has " << field_count
+                             << " columns, expected at least " << ELEMENT_INFO_FIELD_COUNT
+                             << " : " << filename << "\n";
+                        return false;
+                    }
 
                     //logD<< "value = "<< value<<"\n";
                     Element_Info<T_real>* element = nullptr;

@@ -131,6 +131,117 @@ TEMPLATE_STRUCT_DLL_EXPORT Scan_Meta_Info<double>;
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
 /**
+ * @brief Multiplier converting an amplifier sensitivity unit into A/V.
+ *
+ * Mirrors the EPICS mbbo menu ordering used elsewhere: pA/V, nA/V, uA/V, mA/V.
+ * Returns -1 for an unrecognized or empty unit.
+ */
+inline double amp_sens_unit_to_amps_per_volt(const std::string& unit)
+{
+    if (unit == "pA/V") return 1.0e-12;
+    if (unit == "nA/V") return 1.0e-9;
+    if (unit == "uA/V") return 1.0e-6;
+    if (unit == "mA/V") return 1.0e-3;
+    return -1.0;
+}
+
+// Same, from the menu index that gets stored in fit parameters / hdf5
+// (see translate_back_sens_unit): 0 pA/V, 1 nA/V, 2 uA/V, 3 mA/V.
+inline double amp_sens_unit_idx_to_amps_per_volt(int unit_idx)
+{
+    switch (unit_idx)
+    {
+    case 0: return 1.0e-12;
+    case 1: return 1.0e-9;
+    case 2: return 1.0e-6;
+    case 3: return 1.0e-3;
+    default: break;
+    }
+    return -1.0;
+}
+
+/**
+ * @brief Combine a sensitivity number and unit into a single A/V value.
+ *
+ * Returns -1 when either part is unknown, so callers can tell "no amp recorded"
+ * from a real sensitivity and skip any correction that depends on it.
+ */
+template<typename T_real>
+T_real amp_sens_to_amps_per_volt(T_real num, const std::string& unit)
+{
+    double mult = amp_sens_unit_to_amps_per_volt(unit);
+    if (num < (T_real)0.0 || mult <= 0.0)
+    {
+        return (T_real)-1.0;
+    }
+    return (T_real)(num * mult);
+}
+
+template<typename T_real>
+T_real amp_sens_to_amps_per_volt_idx(T_real num, int unit_idx)
+{
+    double mult = amp_sens_unit_idx_to_amps_per_volt(unit_idx);
+    if (num < (T_real)0.0 || mult <= 0.0)
+    {
+        return (T_real)-1.0;
+    }
+    return (T_real)(num * mult);
+}
+
+//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
+/**
+ * @brief Up/downstream amplifier sensitivities belonging to one scan.
+ *
+ * Values are already translated out of the EPICS mbbo representation: us_num is
+ * the real sensitivity (e.g. 200) and us_unit the unit string (e.g. "nA/V").
+ * A negative num, or an empty unit, means "not known for this scan".
+ */
+template<typename T_real>
+struct DLL_EXPORT Amp_Sensitivity
+{
+    Amp_Sensitivity()
+    {
+        clear();
+    }
+
+    void clear()
+    {
+        us_num = (T_real)-1.0;
+        us_unit = "";
+        ds_num = (T_real)-1.0;
+        ds_unit = "";
+    }
+
+    bool has_us_num() const { return us_num >= (T_real)0.0; }
+    bool has_ds_num() const { return ds_num >= (T_real)0.0; }
+    bool has_us_unit() const { return us_unit.length() > 0; }
+    bool has_ds_unit() const { return ds_unit.length() > 0; }
+
+    // Sensitivity expressed in A/V, so two settings recorded with different units
+    // can be compared or divided. Returns -1 when the number or unit is unknown.
+    T_real us_amps_per_volt() const { return amp_sens_to_amps_per_volt<T_real>(us_num, us_unit); }
+    T_real ds_amps_per_volt() const { return amp_sens_to_amps_per_volt<T_real>(ds_num, ds_unit); }
+
+    bool operator==(const Amp_Sensitivity<T_real>& rhs) const
+    {
+        return us_num == rhs.us_num && us_unit == rhs.us_unit
+            && ds_num == rhs.ds_num && ds_unit == rhs.ds_unit;
+    }
+    bool operator!=(const Amp_Sensitivity<T_real>& rhs) const { return !(*this == rhs); }
+
+    T_real us_num;
+    std::string us_unit;
+    T_real ds_num;
+    std::string ds_unit;
+};
+
+TEMPLATE_STRUCT_DLL_EXPORT Amp_Sensitivity<float>;
+TEMPLATE_STRUCT_DLL_EXPORT Amp_Sensitivity<double>;
+
+//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
+/**
  * @brief The Params_Override struct
  */
 template<typename T_real>
@@ -142,9 +253,8 @@ public:
     Scan_Info()
     {
         has_netcdf = false;
-        
     }
-    
+
     ~Scan_Info()
     {
     }
@@ -165,13 +275,19 @@ public:
 
     void initialize_scaler_map_with_dims(const std::string& name_, size_t rows, size_t cols, bool time, const std::string& units)
     {
+        // Deliberately first-one-wins: an existing entry keeps its dimensions, unit and
+        // time_normalized flag. Callers that then write every pixel of a volume must make
+        // sure the dimensions match first (see Spectra_Volume::generate_scaler_maps).
         scaler_maps.try_emplace(name_, std::make_shared<Scaler_Map<T_real>>(name_, rows, cols, time, units));
     }
 
     Scan_Meta_Info<T_real> meta_info;
     std::unordered_map<std::string, std::shared_ptr<Scaler_Map<T_real>>> scaler_maps;
     std::vector<Extra_PV> extra_pvs;
-    bool has_netcdf; 
+    bool has_netcdf;
+
+    // Amplifier sensitivities recovered from extra_pvs via Scaler_Lookup.
+    Amp_Sensitivity<T_real> amp_sens;
 };
 
 TEMPLATE_CLASS_DLL_EXPORT Scan_Info<float>;

@@ -70,7 +70,11 @@ public:
 
     virtual ~Integrated_Spectra_Source();
 
-    virtual void cb_load_spectra_data(size_t row, size_t col, size_t height, size_t width, size_t detector_num, data_struct::Spectra<T_real>* spectra, void* user_data);
+    virtual void cb_load_spectra_data(size_t row, size_t col, size_t height, size_t width, size_t detector_num, data_struct::Spectra<T_real>* spectra, void* user_data) override;
+
+    /// Emits one accumulated integrated-spectra block per detector and clears the
+    /// accumulator. Called by Spectra_File_Source::run() at the end of each dataset.
+    virtual void on_dataset_complete() override;
 
 protected:
 

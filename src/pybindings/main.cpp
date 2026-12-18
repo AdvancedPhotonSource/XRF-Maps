@@ -333,6 +333,10 @@ PYBIND11_MODULE(pyxrfmaps, m) {
     .def_readwrite("ge_dead_layer", &data_struct::Params_Override<float>::ge_dead_layer)
     .def_readwrite("us_amp_sens_num", &data_struct::Params_Override<float>::us_amp_sens_num)
     .def_readwrite("us_amp_sens_unit", &data_struct::Params_Override<float>::us_amp_sens_unit)
+    .def_readwrite("us_amp_sens_num_set", &data_struct::Params_Override<float>::us_amp_sens_num_set)
+    .def_readwrite("us_amp_sens_unit_set", &data_struct::Params_Override<float>::us_amp_sens_unit_set)
+    .def_readwrite("ds_amp_sens_num_set", &data_struct::Params_Override<float>::ds_amp_sens_num_set)
+    .def_readwrite("ds_amp_sens_unit_set", &data_struct::Params_Override<float>::ds_amp_sens_unit_set)
     .def_readwrite("ds_amp_sens_num", &data_struct::Params_Override<float>::ds_amp_sens_num)
     .def_readwrite("ds_amp_sens_unit", &data_struct::Params_Override<float>::ds_amp_sens_unit)
     .def("fill_elements_from_dict", [&](data_struct::Params_Override<float> &self, py::list elements, std::string detector_element)
@@ -404,6 +408,10 @@ PYBIND11_MODULE(pyxrfmaps, m) {
                 d["us_amp_sens_unit"] = self.us_amp_sens_unit;
                 d["ds_amp_sens_num"] = self.ds_amp_sens_num;
                 d["ds_amp_sens_unit"] = self.ds_amp_sens_unit;
+                d["us_amp_sens_num_set"] = self.us_amp_sens_num_set;
+                d["us_amp_sens_unit_set"] = self.us_amp_sens_unit_set;
+                d["ds_amp_sens_num_set"] = self.ds_amp_sens_num_set;
+                d["ds_amp_sens_unit_set"] = self.ds_amp_sens_unit_set;
                 d["theta_pv"] = self.theta_pv;
                 return d;
             }
@@ -467,18 +475,38 @@ PYBIND11_MODULE(pyxrfmaps, m) {
                 if (d.contains("us_amp_sens_num"))
                 {
                     self.us_amp_sens_num = py::cast<float>(d["us_amp_sens_num"]);
+                    self.us_amp_sens_num_set = true;
+                }
+                if (d.contains("us_amp_sens_num_set"))
+                {
+                    self.us_amp_sens_num_set = py::cast<bool>(d["us_amp_sens_num_set"]);
                 }
                 if (d.contains("us_amp_sens_unit"))
                 {
                     self.us_amp_sens_unit = py::cast<std::string>(d["us_amp_sens_unit"]);
+                    self.us_amp_sens_unit_set = true;
+                }
+                if (d.contains("us_amp_sens_unit_set"))
+                {
+                    self.us_amp_sens_unit_set = py::cast<bool>(d["us_amp_sens_unit_set"]);
                 }
                 if (d.contains("ds_amp_sens_num"))
                 {
                     self.ds_amp_sens_num = py::cast<float>(d["ds_amp_sens_num"]);
+                    self.ds_amp_sens_num_set = true;
+                }
+                if (d.contains("ds_amp_sens_num_set"))
+                {
+                    self.ds_amp_sens_num_set = py::cast<bool>(d["ds_amp_sens_num_set"]);
                 }
                 if (d.contains("ds_amp_sens_unit"))
                 {
                     self.ds_amp_sens_unit = py::cast<std::string>(d["ds_amp_sens_unit"]);
+                    self.ds_amp_sens_unit_set = true;
+                }
+                if (d.contains("ds_amp_sens_unit_set"))
+                {
+                    self.ds_amp_sens_unit_set = py::cast<bool>(d["ds_amp_sens_unit_set"]);
                 }
                 if (d.contains("theta_pv"))
                 {

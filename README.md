@@ -1,4 +1,5 @@
-[![Actions Status](https://github.com/aglowacki/XRF-Maps/workflows/CMake/badge.svg)](https://github.com/aglowacki/XRF-Maps/actions)
+[![Linux Status](https://github.com/aglowacki/XRF-Maps/actions/workflows/linux.yml/badge.svg)](https://github.com/aglowacki/XRF-Maps/actions/workflows/linux.yml)
+[![macOS Status](https://github.com/aglowacki/XRF-Maps/actions/workflows/macos.yml/badge.svg)](https://github.com/aglowacki/XRF-Maps/actions/workflows/macos.yml)
 [![Build Status](https://dev.azure.com/aglow/XRF-Maps/_apis/build/status/aglowacki.XRF-Maps?branchName=master)](https://dev.azure.com/aglow/XRF-Maps/_build/latest?definitionId=2&branchName=master)
 
 # XRF-Maps

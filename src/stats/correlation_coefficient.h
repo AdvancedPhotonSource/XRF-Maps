@@ -7,6 +7,7 @@
 #define Correlation_Coefficient_H
 
 #include <Eigen/Core>
+#include <limits>
 
 /*---------------------------------------------------------------------------*/
 /*---------------------------------------------------------------------------*/
@@ -14,6 +15,14 @@
 template<typename _T>
 _T find_coefficient(const Eigen::Array<_T, Eigen::Dynamic, Eigen::RowMajor>& x_arr, const Eigen::Array<_T, Eigen::Dynamic, Eigen::RowMajor>& y_arr)
 {
+    // Eigen's coefficient-wise products assert on a size mismatch only in debug builds;
+    // with NDEBUG set (Release / RelWithDebInfo) a mismatch is silent undefined behaviour.
+    // There is no meaningful coefficient for unpaired samples, so report NaN.
+    if (x_arr.size() != y_arr.size())
+    {
+        return std::numeric_limits<_T>::quiet_NaN();
+    }
+
     Eigen::Array<_T, Eigen::Dynamic, Eigen::RowMajor> xy_arr = x_arr * y_arr;
     Eigen::Array<_T, Eigen::Dynamic, Eigen::RowMajor> xx_arr = x_arr * x_arr;
     Eigen::Array<_T, Eigen::Dynamic, Eigen::RowMajor> yy_arr = y_arr * y_arr;

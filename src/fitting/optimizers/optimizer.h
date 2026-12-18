@@ -277,8 +277,18 @@ void fill_gen_user_data(Gen_User_Data<T_real>& ud,
         ud.weights.resize(energy_range.count());
         ud.weights.fill(1.0);
     }
-    ud.spectra_background = *background;
-    ud.spectra_background = ud.spectra_background.unaryExpr([](T_real v) { return std::isfinite(v) ? v : (T_real)0.0; });
+    // Its sibling fill_user_data() treats a null background as "no background supplied",
+    // so callers written against that contract used to crash here. Fall back to zeros
+    // rather than dereferencing.
+    if (background != nullptr)
+    {
+        ud.spectra_background = *background;
+        ud.spectra_background = ud.spectra_background.unaryExpr([](T_real v) { return std::isfinite(v) ? v : (T_real)0.0; });
+    }
+    else
+    {
+        ud.spectra_background.setZero(energy_range.count());
+    }
 
     ud.spectra_model.resize(energy_range.count());
 }

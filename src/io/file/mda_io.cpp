@@ -47,6 +47,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 
 #include "mda_io.h"
+#include "io/file/aps/aps_fit_params_import.h"
 
 #include <climits>
 
@@ -1711,6 +1712,7 @@ template<typename T_real>
 void MDA_IO<T_real>::_load_extra_pvs_vector()
 {
     std::map<std::string, std::string> name_hash;
+    _scan_info.amp_sens.clear();
     if (_mda_file == nullptr)
     {
         return;
@@ -1771,9 +1773,83 @@ void MDA_IO<T_real>::_load_extra_pvs_vector()
             bool is_time_normalized = false;
             if (data_struct::Scaler_Lookup::inst()->search_pv(e_pv.name, label, is_time_normalized, beamline))
             {
+                // Capture the amplifier sensitivities here, while we still have the
+                // original PV name. Once e_pv.name is replaced by the label below,
+                // search_pv can no longer match it (it is keyed on the PV, not the
+                // label), so this cannot be recovered later from extra_pvs.
+                //
+                // These are EPICS mbbo records. When the scan captured .VAL as a
+                // string we get the menu *string* ("200", "nA/V") -- already the
+                // value we want. When it was captured as an integer we get the menu
+                // *index* instead, which has to be translated the way the override
+                // file's US_AMP_SENS_NUM / _UNIT tags are.
+                bool is_menu_index = (pv->type != EXTRA_PV_STRING);
+
+                // mbbo menu strings can carry padding; trim before interpreting.
+                std::string amp_val = e_pv.value;
+                amp_val.erase(0, amp_val.find_first_not_of(" \t\r\n"));
+                size_t amp_end = amp_val.find_last_not_of(" \t\r\n");
+                if (amp_end != std::string::npos)
+                {
+                    amp_val.erase(amp_end + 1);
+                }
+
+                if (label == STR_US_AMP_NUM_UPPR || label == STR_DS_AMP_NUM_UPPR)
+                {
+                    T_real sens = (T_real)-1.0;
+                    if (is_menu_index)
+                    {
+                        sens = io::file::aps::translate_sens_num<T_real>(amp_val);
+                    }
+                    else
+                    {
+                        // parse_input_real throws on a non numeric string
+                        try
+                        {
+                            sens = parse_input_real<T_real>(amp_val);
+                        }
+                        catch (const std::exception&)
+                        {
+                            sens = (T_real)-1.0;
+                        }
+                    }
+                    if (sens < 0)
+                    {
+                        logW << "Could not interpret " << label << " value '"
+                             << e_pv.value << "' from pv " << e_pv.name << "\n";
+                    }
+                    else if (label == STR_US_AMP_NUM_UPPR)
+                    {
+                        _scan_info.amp_sens.us_num = sens;
+                    }
+                    else
+                    {
+                        _scan_info.amp_sens.ds_num = sens;
+                    }
+                }
+                else if (label == STR_US_AMP_UNIT_UPPR || label == STR_DS_AMP_UNIT_UPPR)
+                {
+                    std::string unit = is_menu_index
+                        ? io::file::aps::translate_sens_unit(amp_val)
+                        : amp_val;
+                    if (unit.length() == 0)
+                    {
+                        logW << "Could not interpret " << label << " value '"
+                             << e_pv.value << "' from pv " << e_pv.name << "\n";
+                    }
+                    else if (label == STR_US_AMP_UNIT_UPPR)
+                    {
+                        _scan_info.amp_sens.us_unit = unit;
+                    }
+                    else
+                    {
+                        _scan_info.amp_sens.ds_unit = unit;
+                    }
+                }
+
                 e_pv.name = label;
             }
-            
+
             // check for tetramm column names and append to scaler_maps
             size_t t1idx = e_pv.name.find("tmm1:");
             size_t t2idx = e_pv.name.find("tmm2:");

@@ -125,6 +125,10 @@ Element_Info<T_real>::Element_Info()
     name = " ";
     density = 1.0;
     mass = 1.0;
+    // Only Element_Info_Map::add_element() / generate_default_elements() ever set this,
+    // so without an explicit null it is an indeterminate pointer that get_f2(),
+    // calc_beta() and get_energies_between() all dereference unconditionally.
+    energies = nullptr;
 
 	T_real zero = (T_real)0.0;
 
@@ -282,6 +286,15 @@ template<typename T_real>
 void Element_Info<T_real>::get_energies_between(T_real energy, T_real* out_low, T_real* out_high, size_t* out_low_idx, size_t* out_high_idx)
 {
     *out_low_idx = 0;
+    *out_high_idx = 0;
+    // The singleton hands out elements whose energy grid stays empty until henke.xdr is
+    // loaded, and Fit_Element_Map::generate_energy_ratio() calls straight into here. Both
+    // loops below compute energies->size()-1 on size_t, which wraps to SIZE_MAX on an
+    // empty grid and reads far out of bounds.
+    if (energies == nullptr || energies->size() == 0)
+    {
+        return;
+    }
     *out_high_idx = energies->size()-1;
     for(size_t l = 0; l < energies->size()-1; l++)
     {
@@ -608,7 +621,16 @@ T_real Element_Info_Map<T_real>::calc_compound_beta(std::string compound_name, T
 template<typename T_real>
 Element_Info<T_real>* Element_Info_Map<T_real>::get_element(int element_number)
 {
-    return _number_element_info_map[element_number];
+    // find(), not operator[]: operator[] default-inserts a nullptr entry for an unknown
+    // key, after which contains()/is_element() report true for it forever. gen_element_map()
+    // does exactly this lookup for every unrecognised element name, so one bad name in a
+    // params-override file used to poison the table for the rest of the process.
+    auto itr = _number_element_info_map.find(element_number);
+    if (itr == _number_element_info_map.end())
+    {
+        return nullptr;
+    }
+    return itr->second;
 }
 
 // ----------------------------------------------------------------------------
@@ -616,7 +638,13 @@ Element_Info<T_real>* Element_Info_Map<T_real>::get_element(int element_number)
 template<typename T_real>
 Element_Info<T_real>* Element_Info_Map<T_real>::get_element(std::string element_name)
 {
-    return _name_element_info_map[element_name];
+    // See the by-number overload above: operator[] would poison the map on a miss.
+    auto itr = _name_element_info_map.find(element_name);
+    if (itr == _name_element_info_map.end())
+    {
+        return nullptr;
+    }
+    return itr->second;
 }
 
 // ----------------------------------------------------------------------------

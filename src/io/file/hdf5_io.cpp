@@ -494,6 +494,15 @@ bool HDF5_IO::start_save_seq(const std::string filename, bool force_new_file, bo
         end_save_seq();
     }
 
+    // --force-new-file: never reopen an existing analyzed file to modify it in place.
+    // open_file_only is exempt on purpose - that mode means "attach to a file that must
+    // already exist" and is used to add quantification to output this same run just
+    // wrote, so deleting it there would throw that work away and then fail to reopen it.
+    if (_always_force_new_file && false == open_file_only)
+    {
+        force_new_file = true;
+    }
+
     if(false == force_new_file)
     {
         _cur_file_id = H5Fopen(filename.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
@@ -3006,6 +3015,68 @@ void HDF5_IO::_add_v9_scalers(hid_t file_id)
 
 //-----------------------------------------------------------------------------
 
+double HDF5_IO::_amp_norm_factor(hid_t file_id, const std::string& lower_norm_scaler)
+{
+    std::string num_name;
+    std::string unit_name;
+    if (lower_norm_scaler == "ds_ic")
+    {
+        num_name = STR_DS_AMP_NUM;
+        unit_name = STR_DS_AMP_UNIT;
+    }
+    else if (lower_norm_scaler == "us_ic")
+    {
+        num_name = STR_US_AMP_NUM;
+        unit_name = STR_US_AMP_UNIT;
+    }
+    else
+    {
+        // SR_Current and anything else does not come through these amplifiers
+        return 1.0;
+    }
+
+    std::stack<std::pair<hid_t, H5_OBJECTS> > close_map;
+
+    // this dataset's own amplifier setting
+    double dataset_num = -1.0;
+    std::string dataset_unit;
+    _load_amp_pair<double>(file_id, close_map,
+        "/MAPS/Scalers/" + num_name, "/MAPS/Scalers/" + unit_name, dataset_num, dataset_unit);
+
+    // the standard's, saved alongside the quantification it produced
+    double standard_num = -1.0;
+    std::string standard_unit;
+    for (int i = 0; i < 2; i++)
+    {
+        std::string base = "/MAPS/Quantification/Standard" + std::to_string(i) + "/Scalers/";
+        if (_load_amp_pair<double>(file_id, close_map, base + num_name, base + unit_name, standard_num, standard_unit))
+        {
+            break;
+        }
+    }
+
+    _close_h5_objects(close_map);
+
+    double dataset_apv = data_struct::amp_sens_to_amps_per_volt<double>(dataset_num, dataset_unit);
+    double standard_apv = data_struct::amp_sens_to_amps_per_volt<double>(standard_num, standard_unit);
+
+    if (dataset_apv > 0.0 && standard_apv > 0.0)
+    {
+        double factor = standard_apv / dataset_apv;
+        if (factor != 1.0)
+        {
+            logI << "Correcting " << lower_norm_scaler << " normalization by " << factor
+                 << " for standard amps " << standard_num << standard_unit
+                 << " vs dataset amps " << dataset_num << dataset_unit << "\n";
+        }
+        return factor;
+    }
+
+    return 1.0;
+}
+
+//-----------------------------------------------------------------------------
+
 bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::string fits_link, std::string normalize_scaler)
 {
     Global_Close_Scope close_scope(_global_close_map);
@@ -3276,6 +3347,13 @@ bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::s
                 return false;
             }
 
+            // The calibration curve below came from the quantification standard's ion
+            // chamber counts while each pixel divides by this dataset's counts. Those
+            // are amplifier output, so a difference in sensitivity between the standard
+            // and this dataset does not cancel; correct for it the same way the
+            // quantified roi csv does.
+            const double amp_factor = _amp_norm_factor(file_id, normalize_scaler);
+
             for(hsize_t i=0; i < chan_dims[0]; i++)
             {
                 double quant_value = 1.0;
@@ -3327,7 +3405,7 @@ bool HDF5_IO::_add_exchange_meta(hid_t file_id, std::string exchange_idx, std::s
                     for(size_t z=0; z < plane_size; z++)
                     {
                         data[z] = (quant_value != 0.0 && ds_ic_data[z] != 0.0)
-                            ? data[z] / quant_value / ds_ic_data[z]
+                            ? data[z] / quant_value / ds_ic_data[z] * amp_factor
                             : 0.0;
                     }
                     status = H5Dwrite(image_dset_id, H5T_NATIVE_DOUBLE, readwrite_space, image_space, H5P_DEFAULT, data.data());

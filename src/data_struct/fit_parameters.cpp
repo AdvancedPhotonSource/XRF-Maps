@@ -198,7 +198,10 @@ void Fit_Parameters<T_real>::divide_fit_values_by(T_real divisor)
 template<typename T_real>
 void Fit_Parameters<T_real>::from_array(std::vector<T_real> &arr)
 {
-    from_array(&arr[0], arr.size());
+    // arr.data() rather than &arr[0]: an empty vector is reachable whenever every
+    // parameter is FIXED (to_array() then returns nothing), and indexing element 0 of an
+    // empty vector is undefined behaviour.
+    from_array(arr.data(), arr.size());
 }
 
 //-----------------------------------------------------------------------------
@@ -394,24 +397,27 @@ template<typename T_real>
 void Fit_Parameters<T_real>::print()
 {
     logit_s << "     Name                   value                min                max  \t step size \t fitting\n\n";
+    // Pad to a width without ever computing a negative count. These are size_t
+    // subtractions: a value wider than the field (std::to_string of
+    // numeric_limits<T>::max() is 46 chars, and the 2-arg Fit_Param ctor sets exactly
+    // that as max_val) used to wrap to ~1.8e19 and make append() throw length_error.
+    auto pad_to = [](std::string s, size_t width) -> std::string
+    {
+        if (s.length() < width)
+        {
+            s.append(width - s.length(), ' ');
+        }
+        return s;
+    };
+
     for(const auto& itr : _params)
     {
-        // 22 is len of longest name COHERENT_SCT_AMPLITUDE 
-        size_t spaces = 24 - itr.first.length();
-        std::string name = itr.first;
-        name.append(spaces, ' ');
-        std::string value = std::to_string(itr.second.value);
-        spaces = 10 - value.length();
-        value.append(spaces, ' ');
-        std::string smin = std::to_string(itr.second.min_val);
-        spaces = 10 - smin.length();
-        smin.append(spaces, ' ');
-        std::string smax = std::to_string(itr.second.max_val);
-        spaces = 10 - smax.length();
-        smax.append(spaces, ' ');
-        std::string step = std::to_string(itr.second.step_size);
-        spaces = 10 - step.length();
-        step.append(spaces, ' ');
+        // 22 is len of longest name COHERENT_SCT_AMPLITUDE
+        std::string name  = pad_to(itr.first, 24);
+        std::string value = pad_to(std::to_string(itr.second.value), 10);
+        std::string smin  = pad_to(std::to_string(itr.second.min_val), 10);
+        std::string smax  = pad_to(std::to_string(itr.second.max_val), 10);
+        std::string step  = pad_to(std::to_string(itr.second.step_size), 10);
         if(itr.second.value > itr.second.max_val || itr.second.value < itr.second.min_val)
         {
             logit_s<<"\033[1;31m "<<" "<<name<<" "<<value<<"\t\t" <<smin << " \t " << smax << " \t " << step << " \t " <<itr.second.bound_type_str() << "\033[0;m \n";    

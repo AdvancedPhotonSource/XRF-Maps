@@ -495,7 +495,8 @@ DLL_EXPORT bool load_and_integrate_spectra_volume(std::string dataset_directory,
 													std::string dataset_file,
 													size_t detector_num,
 													data_struct::Spectra<T_real>& integrated_spectra,
-													data_struct::Params_Override<T_real>* params_override)
+													data_struct::Params_Override<T_real>* params_override,
+													data_struct::Amp_Sensitivity<T_real>* out_amp_sens = nullptr)
 {
     //Dataset importer
     io::file::MDA_IO<T_real> mda_io;
@@ -706,9 +707,14 @@ DLL_EXPORT bool load_and_integrate_spectra_volume(std::string dataset_directory,
         logI << "Loaded integradted spectra from h5.\n";
         if (params_override != nullptr)
         {
-            if (false == io::file::HDF5_IO::inst()->load_quantification_scalers_analyzed_h5(fullpath, params_override))
+            if (false == io::file::HDF5_IO::inst()->load_quantification_scalers_analyzed_h5(fullpath, params_override, out_amp_sens))
             {
                 mda_io.load_quantification_scalers(dataset_directory + "mda" + DIR_END_CHAR + dataset_file, params_override,  has_external_files);
+                // the analyzed h5 had no amps to give; take them from the mda itself
+                if (out_amp_sens != nullptr && mda_io.get_scan_info() != nullptr)
+                {
+                    *out_amp_sens = mda_io.get_scan_info()->amp_sens;
+                }
             }
         }
         return true;
@@ -1002,6 +1008,13 @@ DLL_EXPORT bool load_and_integrate_spectra_volume(std::string dataset_directory,
         if(scan_info->scaler_maps.contains(STR_SR_CURRENT))
         {
             params_override->sr_current = scan_info->scaler_avg_value(STR_SR_CURRENT);
+        }
+        // Hand back this file's own amplifier sensitivities. Deliberately not written
+        // into params_override: that dict is shared with the sample dataset, and a
+        // quantification standard's gain settings must not leak into the sample's.
+        if (out_amp_sens != nullptr)
+        {
+            *out_amp_sens = scan_info->amp_sens;
         }
     }
 

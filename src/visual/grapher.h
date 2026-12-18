@@ -36,20 +36,65 @@ freely, subject to the following restrictions:
 #include <QtCharts/QLogValueAxis>
 #include <QtCharts/QValueAxis>
 #include <QApplication>
+#include <QCoreApplication>
+#include <QThread>
 #include <QtCharts/QLineSeries>
 #include <QtCharts/QBarSet>
 #include <QtCharts/QScatterSeries>
+#include <utility>
+#include <memory>
+#include <map>
 
 using namespace data_struct;
 
 namespace visual
 {
 
+namespace detail
+{
+
+// Qt's chart layout and rich-text machinery are GUI-thread only and keep shared
+// global state (the HTML/CSS parser, and ChartPresenter's scratch text item used
+// to measure legend and axis labels). Building or rendering a chart on a worker
+// thread races with any rich-text work happening on the GUI thread - uProbeX
+// appends HTML to its log widget continuously while a fit runs - and faults
+// inside QTextDocument layout with a null root frame.
+//
+// The render therefore has to happen on the GUI thread. It must NOT block the
+// caller while it does. A fit worker holds the HDF5 mutex for its whole job, and
+// GUI-thread code blocks on that mutex, on thread-pool futures, and on
+// QThread::wait() from widget destructors. Blocking here closes a cycle - worker
+// waits on the GUI event loop, GUI waits on the worker - whose only exit is a
+// force quit.
+//
+// So the caller posts the work and returns immediately. Every plot function
+// below copies what it needs into a self-contained snapshot first, because the
+// originals (Detector, Element_Quant, the fit arrays) are freed as soon as the
+// fit moves on. A plot still queued when the app exits is simply never drawn.
+//
+// With no QCoreApplication (plain console use) there is no GUI thread to hop to,
+// so the callable runs inline exactly as before.
+template<typename Func>
+void post_to_gui_thread(Func&& func)
+{
+    QCoreApplication* app = QCoreApplication::instance();
+    if (app == nullptr || QThread::currentThread() == app->thread())
+    {
+        func();
+        return;
+    }
+    if (false == QMetaObject::invokeMethod(app, std::forward<Func>(func), Qt::QueuedConnection))
+    {
+        logE << "Could not post plot render to the GUI thread; skipping plot.\n";
+    }
+}
+
+} // namespace detail
 
 // ----------------------------------------------------------------------------
 
 template<typename T_real>
-DLL_EXPORT void SavePlotSpectras(std::string path,
+DLL_EXPORT void SavePlotSpectras_impl(std::string path,
                       const data_struct::ArrayTr<T_real>* const energy,
                       const data_struct::ArrayTr<T_real>* const spectra,
                       const data_struct::ArrayTr<T_real>* const model,
@@ -206,6 +251,57 @@ DLL_EXPORT void SavePlotSpectras(std::string path,
 // ----------------------------------------------------------------------------
 
 template<typename T_real>
+DLL_EXPORT void SavePlotSpectras(std::string path,
+                      const data_struct::ArrayTr<T_real>* const energy,
+                      const data_struct::ArrayTr<T_real>* const spectra,
+                      const data_struct::ArrayTr<T_real>* const model,
+                      const data_struct::ArrayTr<T_real>* const background,
+                      bool log_them)
+{
+    if (spectra == nullptr || model == nullptr || background == nullptr)
+    {
+        logW << "Cannot save spectra plot " << path << ": a required array is null.\n";
+        return;
+    }
+
+    // Copied, not referenced: the render runs later, on the GUI thread, after the
+    // fit that owns these arrays has moved on.
+    struct Snapshot
+    {
+        std::string path;
+        bool has_energy = false;
+        data_struct::ArrayTr<T_real> energy;
+        data_struct::ArrayTr<T_real> spectra;
+        data_struct::ArrayTr<T_real> model;
+        data_struct::ArrayTr<T_real> background;
+        bool log_them = false;
+    };
+
+    auto snap = std::make_shared<Snapshot>();
+    snap->path = std::move(path);
+    snap->has_energy = (energy != nullptr);
+    if (snap->has_energy)
+    {
+        snap->energy = *energy;
+    }
+    snap->spectra = *spectra;
+    snap->model = *model;
+    snap->background = *background;
+    snap->log_them = log_them;
+
+    detail::post_to_gui_thread([snap]()
+    {
+        SavePlotSpectras_impl(snap->path,
+                              snap->has_energy ? &snap->energy : nullptr,
+                              &snap->spectra,
+                              &snap->model,
+                              &snap->background,
+                              snap->log_them);
+    });
+}
+// ----------------------------------------------------------------------------
+
+template<typename T_real>
 DLL_EXPORT void SavePlotSpectrasFromConsole(std::string path,
     const data_struct::ArrayTr<T_real>* const energy,
     const data_struct::ArrayTr<T_real>* const spectra,
@@ -284,8 +380,8 @@ DLL_EXPORT bool contains_shell(data_struct::Electron_Shell shell_idx, std::unord
 // ----------------------------------------------------------------------------
 
 template<typename T_real>
-DLL_EXPORT void SavePlotCalibrationCurve(std::string path,
-                              Detector<T_real>* detector,
+DLL_EXPORT void SavePlotCalibrationCurve_impl(std::string path,
+                              const std::map<std::string, std::unordered_map<std::string, T_real> >& standard_weights,
                                 std::string quantifier_scaler_name,
                                 std::unordered_map<std::string, Element_Quant<T_real>*>* K_elements_with_weights,
                                 std::unordered_map<std::string, Element_Quant<T_real>*>* L_elements_with_weights,
@@ -295,7 +391,7 @@ DLL_EXPORT void SavePlotCalibrationCurve(std::string path,
                               int zstart,
                               int zstop)
 {
-    if (K_elements_with_weights == nullptr || L_elements_with_weights == nullptr || M_elements_with_weights == nullptr || detector == nullptr || curve_quant_map == nullptr)
+    if (K_elements_with_weights == nullptr || L_elements_with_weights == nullptr || M_elements_with_weights == nullptr || curve_quant_map == nullptr)
     {
         logW << "detector is null. Cannot save png " << path << ". \n";
         return;
@@ -351,12 +447,12 @@ DLL_EXPORT void SavePlotCalibrationCurve(std::string path,
     T_real min_y = 9999999.0;
     T_real max_y = -9999999.0;
     std::map< data_struct::Electron_Shell, int> shell_list;
-    for (auto& s_itr : detector->quantification_standards)
+    for (const auto& s_itr : standard_weights)
     {
         QScatterSeries* e_series = new QScatterSeries();
         e_series->setName(QString::fromStdString(s_itr.first));
 
-        for (const auto& itr : s_itr.second.element_standard_weights)
+        for (const auto& itr : s_itr.second)
         {
             if (K_elements_with_weights->count(itr.first) > 0 || L_elements_with_weights->count(itr.first) > 0 || M_elements_with_weights->count(itr.first) > 0 )
             {
@@ -479,6 +575,94 @@ DLL_EXPORT void SavePlotCalibrationCurve(std::string path,
     //delete axisYLog10;
     delete chartView;
     //delete axisX;
+}
+
+// ----------------------------------------------------------------------------
+
+template<typename T_real>
+DLL_EXPORT void SavePlotCalibrationCurve(std::string path,
+                              Detector<T_real>* detector,
+                                std::string quantifier_scaler_name,
+                                std::unordered_map<std::string, Element_Quant<T_real>*>* K_elements_with_weights,
+                                std::unordered_map<std::string, Element_Quant<T_real>*>* L_elements_with_weights,
+                                std::unordered_map<std::string, Element_Quant<T_real>*>* M_elements_with_weights,
+                                std::unordered_map<Electron_Shell, std::vector<Element_Quant<T_real>> >* curve_quant_map,
+                              int zstart,
+                              int zstop)
+{
+    if (detector == nullptr || K_elements_with_weights == nullptr || L_elements_with_weights == nullptr
+        || M_elements_with_weights == nullptr || curve_quant_map == nullptr)
+    {
+        logW << "detector is null. Cannot save png " << path << ". \n";
+        return;
+    }
+
+    // Everything the render touches is copied here. The render runs later on the
+    // GUI thread, by which time the Detector and the Element_Quant vectors it
+    // owns may already be gone.
+    struct Snapshot
+    {
+        std::string path;
+        std::string quantifier_scaler_name;
+        std::map<std::string, std::unordered_map<std::string, T_real> > standard_weights;
+        std::unordered_map<std::string, Element_Quant<T_real> > K_owned, L_owned, M_owned;
+        std::unordered_map<std::string, Element_Quant<T_real>*> K_ptrs, L_ptrs, M_ptrs;
+        std::unordered_map<Electron_Shell, std::vector<Element_Quant<T_real> > > curve_quant_map;
+        int zstart = 0;
+        int zstop = 0;
+    };
+
+    auto snap = std::make_shared<Snapshot>();
+    snap->path = std::move(path);
+    snap->quantifier_scaler_name = std::move(quantifier_scaler_name);
+    snap->zstart = zstart;
+    snap->zstop = zstop;
+    snap->curve_quant_map = *curve_quant_map;
+
+    // Detector is non-copyable and is freed when the fit ends, so take only the
+    // standard names and element weights the plot actually reads.
+    for (const auto& s_itr : detector->quantification_standards)
+    {
+        snap->standard_weights[s_itr.first] = s_itr.second.element_standard_weights;
+    }
+
+    // These Element_Quant pointers point into the detector's fitting_quant_map.
+    // Copy the values and re-point at our own copies. A null entry is kept as a
+    // null entry so the impl's count()/nullptr checks behave exactly as before;
+    // unordered_map keeps element addresses stable, so the pointers stay valid.
+    auto copy_quants = [](const std::unordered_map<std::string, Element_Quant<T_real>*>& src,
+                          std::unordered_map<std::string, Element_Quant<T_real> >& owned,
+                          std::unordered_map<std::string, Element_Quant<T_real>*>& ptrs)
+    {
+        for (const auto& itr : src)
+        {
+            if (itr.second != nullptr)
+            {
+                owned.emplace(itr.first, *(itr.second));
+            }
+        }
+        for (const auto& itr : src)
+        {
+            auto owned_itr = owned.find(itr.first);
+            ptrs[itr.first] = (owned_itr == owned.end()) ? nullptr : &(owned_itr->second);
+        }
+    };
+    copy_quants(*K_elements_with_weights, snap->K_owned, snap->K_ptrs);
+    copy_quants(*L_elements_with_weights, snap->L_owned, snap->L_ptrs);
+    copy_quants(*M_elements_with_weights, snap->M_owned, snap->M_ptrs);
+
+    detail::post_to_gui_thread([snap]()
+    {
+        SavePlotCalibrationCurve_impl(snap->path,
+                                      snap->standard_weights,
+                                      snap->quantifier_scaler_name,
+                                      &(snap->K_ptrs),
+                                      &(snap->L_ptrs),
+                                      &(snap->M_ptrs),
+                                      &(snap->curve_quant_map),
+                                      snap->zstart,
+                                      snap->zstop);
+    });
 }
 
 // ----------------------------------------------------------------------------

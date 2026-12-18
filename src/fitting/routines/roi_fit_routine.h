@@ -83,7 +83,9 @@ public:
     void set_fit_separate_shells(bool val) { _separate_shells = val;}
 protected:
 
-      bool _separate_shells;
+      // Default-initialised here: the constructor body sets nothing, so without this
+      // fit_spectra() branched on an indeterminate bool.
+      bool _separate_shells = false;
 
 
 private:

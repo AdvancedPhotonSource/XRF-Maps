@@ -313,7 +313,7 @@ bool load_and_fit_quantification_datasets(data_struct::Analysis_Job<double>* ana
                     {
                         standard_itr.standard_filename[std_str_len - 2] = 'd';
                         quantification_standard->standard_filename = standard_itr.standard_filename;
-                        if (false == io::file::load_and_integrate_spectra_volume(analysis_job->dataset_directory, quantification_standard->standard_filename, detector_num, quantification_standard->integrated_spectra, override_params))
+                        if (false == io::file::load_and_integrate_spectra_volume(analysis_job->dataset_directory, quantification_standard->standard_filename, detector_num, quantification_standard->integrated_spectra, override_params, &(quantification_standard->amp_sens)))
                         {
                             logE << "Could not load file " << standard_itr.standard_filename << " for detector" << detector_num << "\n";
                             return false;
@@ -344,7 +344,7 @@ bool load_and_fit_quantification_datasets(data_struct::Analysis_Job<double>* ana
         }
         else
         {
-            if (false == io::file::load_and_integrate_spectra_volume(analysis_job->dataset_directory, quantification_standard->standard_filename, detector_num, quantification_standard->integrated_spectra, override_params))
+            if (false == io::file::load_and_integrate_spectra_volume(analysis_job->dataset_directory, quantification_standard->standard_filename, detector_num, quantification_standard->integrated_spectra, override_params, &(quantification_standard->amp_sens)))
             {
                 logE << "Could not load file " << standard_itr.standard_filename << " for detector " << detector_num << "\n";
                 return false;
