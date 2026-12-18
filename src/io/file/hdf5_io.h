@@ -11310,7 +11310,15 @@ private:
     void _add_extra_pvs(hid_t file_id, std::string group_name);
 
     bool _add_exchange_meta(hid_t file_id, std::string exchange_idx, std::string fits_link, std::string normalize_scaler);
-	
+
+    // Ratio correcting for the quantification standard having run at a different
+    // amplifier sensitivity than this dataset, for the ion chamber named by
+    // lower_norm_scaler ("ds_ic" / "us_ic"). Both settings are read back out of the
+    // file itself. Returns 1.0 when they match, for any other scaler, or when
+    // either side was not recorded.
+    double _amp_norm_factor(hid_t file_id, const std::string& lower_norm_scaler);
+
+
     bool _open_h5_object(hid_t &id, H5_OBJECTS obj, std::stack<std::pair<hid_t, H5_OBJECTS> > &close_map, std::string s1, hid_t id2, bool log_error=true, bool close_on_fail=true);
     bool _open_or_create_group(const std::string name, hid_t parent_id, hid_t& out_id, bool log_error = true, bool close_on_fail = true);
     bool _create_memory_space(int rank, const hsize_t* count, hid_t& out_id);

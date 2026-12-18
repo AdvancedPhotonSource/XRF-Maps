@@ -581,7 +581,9 @@ ELSEIF (UNIX)
     set_target_properties(libxrf_fit libxrf_io PROPERTIES COMPILE_FLAGS "-DDARWIN")
     set_target_properties(libxrf_fit libxrf_io PROPERTIES MACOSX_RPATH "$ORIGIN")
     set_target_properties(libxrf_fit libxrf_io PROPERTIES LINK_FLAGS "-undefined dynamic_lookup -dead_strip")
-    IF (NOT ${U_CMAKE_BUILD_TYPE} MATCHES DEBUG)
+    # RelWithDebInfo compiles with -g; stripping here would discard the debug
+    # map that lldb needs to find the DWARF in the .o files, so skip it there.
+    IF (NOT ${U_CMAKE_BUILD_TYPE} MATCHES DEBUG AND NOT ${U_CMAKE_BUILD_TYPE} STREQUAL "RELWITHDEBINFO")
       add_custom_command(TARGET libxrf_fit POST_BUILD COMMAND strip -u -r ${PROJECT_SOURCE_DIR}/bin/libxrf_fit.dylib)
       add_custom_command(TARGET libxrf_io POST_BUILD COMMAND strip -u -r ${PROJECT_SOURCE_DIR}/bin/libxrf_io.dylib)
     ENDIF()
