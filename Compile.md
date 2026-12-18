@@ -34,6 +34,34 @@ xraylib is built from the submodule by cmake/BuildXraylib.cmake, so there is not
 install first. Select it at run time with `xrf_maps --use-xraylib`; without that argument
 the reference/ data files are used exactly as before.
 
+## Unit tests
+The unit tests are opt-in and use GoogleTest, which cmake downloads with `FetchContent`
+(so the first configure with tests enabled needs network access).
+
+* mkdir build
+* cd build
+* cmake -DBUILD_TESTS=ON ../
+* cmake --build . --config Release
+* ctest --build-config Release --output-on-failure
+
+Each test executable is also runnable on its own out of `bin/` (for example
+`./bin/test_spectra --gtest_filter='SpectraConstructors.*'`).
+
+To add a test, drop `test/unit/test_<name>.cpp` in place and add one line to the list at
+the bottom of `CMakeLists.txt`:
+
+```cmake
+xrf_add_unit_test(test_<name>)
+```
+
+By default it links `libxrf_io`, `libxrf_fit`, netCDF and HDF5. Pass `LIBS ...` to
+override that set, or `SOURCES ...` for code that is not in either library (as
+`test_dataset_file_selection` does).
+
+Tests are expected to be self-contained: they synthesize whatever input they need in a
+temporary directory rather than reading from `test/2_ID_E_dataset`, which is not fully
+checked in. CI runs `ctest` on Linux, macOS and Windows after every build.
+
 ## Linux HPC
 ### Nersc Cori
 * module swap craype-haswell craype-mic-knl

@@ -708,162 +708,124 @@ if(BUILD_TESTS)
     )
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
-
-    add_executable(test_netcdf_io test/unit/test_netcdf_io.cpp)
-
-    set_target_properties(test_netcdf_io PROPERTIES
-        CXX_STANDARD 20
-        CXX_STANDARD_REQUIRED YES
-        CXX_EXTENSIONS NO
-    )
-
-    foreach(CompilerFlag ${CompilerFlags})
-        set_target_properties(test_netcdf_io PROPERTIES ${CompilerFlag} ${PROJECT_SOURCE_DIR}/bin)
-    endforeach()
-
-    IF (APPLE)
-        set_target_properties(test_netcdf_io PROPERTIES MACOSX_RPATH "$ORIGIN")
-    ENDIF()
-
-    target_link_libraries(test_netcdf_io
-        PRIVATE
-            GTest::gtest_main
-            libxrf_io
-            libxrf_fit
-            netCDF::netcdf
-            ${CMAKE_THREAD_LIBS_INIT}
-    )
-
     include(GoogleTest)
-    gtest_discover_tests(test_netcdf_io)
-
-    add_executable(test_hdf5_io test/unit/test_hdf5_io.cpp)
-
-    set_target_properties(test_hdf5_io PROPERTIES
-        CXX_STANDARD 20
-        CXX_STANDARD_REQUIRED YES
-        CXX_EXTENSIONS NO
-    )
-
-    foreach(CompilerFlag ${CompilerFlags})
-        set_target_properties(test_hdf5_io PROPERTIES ${CompilerFlag} ${PROJECT_SOURCE_DIR}/bin)
-    endforeach()
-
-    IF (APPLE)
-        set_target_properties(test_hdf5_io PROPERTIES MACOSX_RPATH "$ORIGIN")
-    ENDIF()
 
     if(TARGET hdf5::hdf5-shared)
         set(XRF_TEST_HDF5_TARGET hdf5::hdf5-shared)
     elseif(TARGET hdf5::hdf5-static)
         set(XRF_TEST_HDF5_TARGET hdf5::hdf5-static)
     else()
-        message(FATAL_ERROR "No HDF5 library target is available for test_hdf5_io")
+        message(FATAL_ERROR "No HDF5 library target is available for the unit tests")
     endif()
 
-    target_link_libraries(test_hdf5_io
-        PRIVATE
-            GTest::gtest_main
-            libxrf_io
-            libxrf_fit
-            ${XRF_TEST_HDF5_TARGET}
-            ${CMAKE_THREAD_LIBS_INIT}
+    # Every unit test links the same set unless it passes LIBS explicitly. Over-linking
+    # costs nothing here (the libraries are built anyway) and keeps each new test to a
+    # single line below.
+    set(XRF_TEST_DEFAULT_LIBS
+        libxrf_io
+        libxrf_fit
+        netCDF::netcdf
+        ${XRF_TEST_HDF5_TARGET}
     )
 
-    gtest_discover_tests(test_hdf5_io)
+    # xrf_add_unit_test(<name> [SOURCES ...] [LIBS ...])
+    #   Builds test/unit/<name>.cpp (plus any extra SOURCES) into bin/<name> and
+    #   registers its TEST()s with ctest.
+    function(xrf_add_unit_test test_name)
+        cmake_parse_arguments(XRF_TEST "" "" "SOURCES;LIBS" ${ARGN})
 
-    add_executable(test_hl_file_io test/unit/test_hl_file_io.cpp)
+        add_executable(${test_name}
+            test/unit/${test_name}.cpp
+            ${XRF_TEST_SOURCES}
+        )
 
-    set_target_properties(test_hl_file_io PROPERTIES
-        CXX_STANDARD 20
-        CXX_STANDARD_REQUIRED YES
-        CXX_EXTENSIONS NO
-    )
+        set_target_properties(${test_name} PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED YES
+            CXX_EXTENSIONS NO
+        )
 
-    foreach(CompilerFlag ${CompilerFlags})
-        set_target_properties(test_hl_file_io PROPERTIES ${CompilerFlag} ${PROJECT_SOURCE_DIR}/bin)
-    endforeach()
+        foreach(CompilerFlag ${CompilerFlags})
+            set_target_properties(${test_name} PROPERTIES ${CompilerFlag} ${PROJECT_SOURCE_DIR}/bin)
+        endforeach()
 
-    IF (APPLE)
-        set_target_properties(test_hl_file_io PROPERTIES MACOSX_RPATH "$ORIGIN")
-    ENDIF()
+        IF (APPLE)
+            set_target_properties(${test_name} PROPERTIES MACOSX_RPATH TRUE)
+        ENDIF()
 
-    target_link_libraries(test_hl_file_io
-        PRIVATE
-            GTest::gtest_main
-            libxrf_io
-            libxrf_fit
-            ${CMAKE_THREAD_LIBS_INIT}
-    )
+        if(XRF_TEST_LIBS)
+            set(_libs ${XRF_TEST_LIBS})
+        else()
+            set(_libs ${XRF_TEST_DEFAULT_LIBS})
+        endif()
 
-    gtest_discover_tests(test_hl_file_io)
+        target_link_libraries(${test_name}
+            PRIVATE
+                GTest::gtest_main
+                ${_libs}
+                ${CMAKE_THREAD_LIBS_INIT}
+        )
 
-    add_executable(test_spectra test/unit/test_spectra.cpp)
+        # DISCOVERY_MODE PRE_TEST enumerates the test cases when ctest runs rather than
+        # as a post-build step. That keeps a test binary that fails to start (a missing
+        # DLL on Windows, a missing shared lib on Linux) from breaking the *build*, and
+        # avoids running every test twice in CI.
+        # RESOURCE_LOCK keeps ctest from running two cases of the SAME binary at once.
+        # Each test binary owns a fixed-name scratch directory under the system temp dir
+        # (and some touch process-global singletons), so without this `ctest -j` races
+        # two cases against the same directory and fails spuriously. Different binaries
+        # use different scratch names and still run in parallel.
+        gtest_discover_tests(${test_name}
+            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+            DISCOVERY_MODE PRE_TEST
+            PROPERTIES
+                TIMEOUT 300
+                RESOURCE_LOCK ${test_name}
+        )
+    endfunction()
 
-    set_target_properties(test_spectra PROPERTIES
-        CXX_STANDARD 20
-        CXX_STANDARD_REQUIRED YES
-        CXX_EXTENSIONS NO
-    )
+    # --- io ---
+    xrf_add_unit_test(test_netcdf_io)
+    xrf_add_unit_test(test_hdf5_io)
+    xrf_add_unit_test(test_hl_file_io)
+    xrf_add_unit_test(test_basic_serializer)
+    xrf_add_unit_test(test_csv_io)
+    xrf_add_unit_test(test_mca_io)
+    xrf_add_unit_test(test_edf_io)
+    xrf_add_unit_test(test_aps_import)
+    xrf_add_unit_test(test_file_scan)
+    xrf_add_unit_test(test_mda_io)
+    xrf_add_unit_test(test_hdf5_raii)
 
-    foreach(CompilerFlag ${CompilerFlags})
-        set_target_properties(test_spectra PROPERTIES ${CompilerFlag} ${PROJECT_SOURCE_DIR}/bin)
-    endforeach()
+    # --- data_struct ---
+    xrf_add_unit_test(test_spectra)
+    xrf_add_unit_test(test_spectra_line_volume)
+    xrf_add_unit_test(test_stream_block)
+    xrf_add_unit_test(test_scaler_lookup)
+    xrf_add_unit_test(test_fit_parameters)
+    xrf_add_unit_test(test_fit_element_map)
+    xrf_add_unit_test(test_element_info)
+    xrf_add_unit_test(test_detector)
+    xrf_add_unit_test(test_analysis_job)
+    xrf_add_unit_test(test_quantification_standard)
 
-    IF (APPLE)
-        set_target_properties(test_spectra PROPERTIES MACOSX_RPATH "$ORIGIN")
-    ENDIF()
+    # --- fitting / quantification / stats ---
+    xrf_add_unit_test(test_gaussian_model)
+    xrf_add_unit_test(test_optimizer)
+    xrf_add_unit_test(test_fit_routines)
+    xrf_add_unit_test(test_quantification_model)
+    xrf_add_unit_test(test_correlation_coefficient)
 
-    target_link_libraries(test_spectra
-        PRIVATE
-            GTest::gtest_main
-            libxrf_fit
-            ${CMAKE_THREAD_LIBS_INIT}
-    )
+    # --- workflow ---
+    xrf_add_unit_test(test_threadpool)
+    xrf_add_unit_test(test_distributor)
+    xrf_add_unit_test(test_workflow_sources)
 
-    gtest_discover_tests(test_spectra)
-
-    add_executable(test_basic_serializer test/unit/test_basic_serializer.cpp)
-
-    set_target_properties(test_basic_serializer PROPERTIES
-        CXX_STANDARD 20
-        CXX_STANDARD_REQUIRED YES
-        CXX_EXTENSIONS NO
-    )
-
-    foreach(CompilerFlag ${CompilerFlags})
-        set_target_properties(test_basic_serializer PROPERTIES ${CompilerFlag} ${PROJECT_SOURCE_DIR}/bin)
-    endforeach()
-
-    IF (APPLE)
-        set_target_properties(test_basic_serializer PROPERTIES MACOSX_RPATH "$ORIGIN")
-    ENDIF()
-
-    target_link_libraries(test_basic_serializer
-        PRIVATE
-            GTest::gtest_main
-            libxrf_io
-            libxrf_fit
-            ${CMAKE_THREAD_LIBS_INIT}
-    )
-
-    gtest_discover_tests(test_basic_serializer)
-
-    add_executable(test_dataset_file_selection
-        test/unit/test_dataset_file_selection.cpp
-        src/core/dataset_file_selection.cpp
-    )
-
-    set_target_properties(test_dataset_file_selection PROPERTIES
-        CXX_STANDARD 20
-        CXX_STANDARD_REQUIRED YES
-        CXX_EXTENSIONS NO
-    )
-
-    foreach(CompilerFlag ${CompilerFlags})
-        set_target_properties(test_dataset_file_selection PROPERTIES ${CompilerFlag} ${PROJECT_SOURCE_DIR}/bin)
-    endforeach()
-
-    target_link_libraries(test_dataset_file_selection PRIVATE GTest::gtest_main)
-    gtest_discover_tests(test_dataset_file_selection)
+    # --- core / cli ---
+    # dataset_file_selection.cpp is only compiled into the xrf_maps executable, so the
+    # test has to compile it in directly.
+    xrf_add_unit_test(test_dataset_file_selection
+        SOURCES src/core/dataset_file_selection.cpp)
+    xrf_add_unit_test(test_command_line_parser)
+    xrf_add_unit_test(test_mem_info)
 endif()

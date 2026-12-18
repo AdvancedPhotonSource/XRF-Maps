@@ -37,13 +37,17 @@ jobs:
     - name: Configure CMake
       shell: bash
       working-directory: ${{github.workspace}}/build
-      run: cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DCMAKE_TOOLCHAIN_FILE=./vcpkg/scripts/buildsystems/vcpkg.cmake -DBUILD_WITH_ZMQ=ON
+      run: cmake $GITHUB_WORKSPACE -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DCMAKE_TOOLCHAIN_FILE=./vcpkg/scripts/buildsystems/vcpkg.cmake -DBUILD_WITH_ZMQ=ON -DBUILD_TESTS=ON
     - name: Build
       working-directory: ${{github.workspace}}/build
       shell: bash
       # Execute the build.  You can specify a specific target with "--target <NAME>"
       run: cmake --build . --config $BUILD_TYPE
-    - name: Test
+    - name: Unit tests
+      working-directory: ${{github.workspace}}/build
+      shell: bash
+      run: ctest --build-config $BUILD_TYPE --output-on-failure
+    - name: Integration smoke test
       working-directory: ${{github.workspace}}/bin
       shell: bash
       run: |
@@ -56,7 +60,7 @@ jobs:
       run: |
         mkdir install
         rsync -RavzP reference install
-        rsync -RavzP bin install
+        rsync -RavzP --exclude 'test_*' bin install
         cd install
         echo '{"branchName":"${{ github.ref }}","commitHash":"${{ github.sha }}"}' >> version.json
     - uses: actions/upload-artifact@v4
