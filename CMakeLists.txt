@@ -337,6 +337,9 @@ set(libxrf_fit_SOURCE
     src/fitting/optimizers/nlopt_optimizer.cpp
     src/data_struct/detector.cpp
     src/data_struct/analysis_job.cpp
+    # Error counter behind logE. Lives in libxrf_fit because both libxrf_io and the
+    # executable link it, so there is exactly one counter for the whole program.
+    src/core/error_log.cpp
 )
 
 IF (BUILD_WITH_METAL AND BUILD_WITH_CUDA)
@@ -828,4 +831,5 @@ if(BUILD_TESTS)
         SOURCES src/core/dataset_file_selection.cpp)
     xrf_add_unit_test(test_command_line_parser)
     xrf_add_unit_test(test_mem_info)
+    xrf_add_unit_test(test_error_log)
 endif()

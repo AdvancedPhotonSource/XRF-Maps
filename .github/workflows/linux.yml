@@ -54,7 +54,20 @@ jobs:
       shell: bash
       run: |
         ls -lh ${{github.workspace}}/vcpkg/installed/x64-linux/lib
+        set +e
         ./xrf_maps --dir ${{github.workspace}}/test/2_ID_E_dataset --nthreads 2 --fit roi --detectors 0
+        rc=$?
+        set -e
+        # xrf_maps returns the number of logged errors as its exit status. Several
+        # expected fallbacks are still logged with logE (probing for optional
+        # per-detector override files, detectors past the end of a file), so even a
+        # healthy run is non-zero. Only treat a crash (128+signal) or a shell level
+        # failure (126 not executable, 127 not found) as a failure here.
+        if [ "$rc" -ge 126 ]; then
+          echo "xrf_maps terminated abnormally (exit $rc)"
+          exit 1
+        fi
+        echo "xrf_maps exited with $rc logged error(s)"
     - name: Cp Ref to Install
       working-directory: ${{github.workspace}}
       shell: bash

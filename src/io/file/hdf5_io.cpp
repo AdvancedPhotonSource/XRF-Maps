@@ -494,6 +494,15 @@ bool HDF5_IO::start_save_seq(const std::string filename, bool force_new_file, bo
         end_save_seq();
     }
 
+    // --force-new-file: never reopen an existing analyzed file to modify it in place.
+    // open_file_only is exempt on purpose - that mode means "attach to a file that must
+    // already exist" and is used to add quantification to output this same run just
+    // wrote, so deleting it there would throw that work away and then fail to reopen it.
+    if (_always_force_new_file && false == open_file_only)
+    {
+        force_new_file = true;
+    }
+
     if(false == force_new_file)
     {
         _cur_file_id = H5Fopen(filename.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);

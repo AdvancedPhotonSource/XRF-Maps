@@ -7284,6 +7284,15 @@ public:
 
     const std::string& get_filename() { return _cur_filename; }
 
+    /// Process wide "--force-new-file" policy. When set, every save sequence that would
+    /// have reopened an existing analyzed .h5 to modify it in place instead deletes it
+    /// and writes a fresh one. Opening a file purely to add to output this same run has
+    /// already written (start_save_seq with open_file_only) is deliberately exempt - see
+    /// start_save_seq().
+    void set_always_force_new_file(bool val) { _always_force_new_file = val; }
+
+    bool get_always_force_new_file() const { return _always_force_new_file; }
+
     bool copy_to_raw_grp(const std::string filename, const std::string src_path);
 
     //-----------------------------------------------------------------------------
@@ -11387,6 +11396,8 @@ private:
 
     hid_t _cur_file_id;
     std::string _cur_filename;
+    /// --force-new-file : see set_always_force_new_file()
+    bool _always_force_new_file = false;
     std::stack<std::pair<hid_t, H5_OBJECTS> > _global_close_map;
 
 };

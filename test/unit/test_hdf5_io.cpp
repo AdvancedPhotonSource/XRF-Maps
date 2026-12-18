@@ -961,3 +961,163 @@ TEST_F(HDF5_IO_Test, GenerateElementStatistics_NumberedDetectorIgnoresAveragedFi
     EXPECT_FALSE(generate_element_statistics(job));
     EXPECT_FALSE(std::filesystem::exists(tmp_dir / "element_statistics.csv"));
 }
+
+// ============================================================
+// --force-new-file : HDF5_IO::set_always_force_new_file()
+//
+// Normally start_save_seq() reopens an existing analyzed .h5 with H5F_ACC_RDWR so a
+// re-run adds to it in place. With the process wide force-new-file policy set, the
+// existing file is deleted and a fresh one created instead. The one exemption is
+// open_file_only, which means "attach to a file that must already exist" and is used to
+// add quantification to output the same run just wrote - deleting there would discard
+// that work and then fail to reopen.
+// ============================================================
+
+namespace
+{
+// Writes a marker dataset so a later open can tell "same file" from "fresh file".
+void write_marker_h5(const std::string& path)
+{
+    hid_t fid = H5Fcreate(path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+    ASSERT_GE(fid, 0);
+    hsize_t dims[1] = { 1 };
+    hid_t sid = H5Screate_simple(1, dims, nullptr);
+    hid_t did = H5Dcreate(fid, "pre_existing_marker", H5T_NATIVE_INT, sid,
+                          H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    int v = 7;
+    H5Dwrite(did, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, &v);
+    H5Dclose(did);
+    H5Sclose(sid);
+    H5Fclose(fid);
+}
+
+bool marker_present(const std::string& path)
+{
+    hid_t fid = H5Fopen(path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (fid < 0)
+    {
+        return false;
+    }
+    const bool found = H5Lexists(fid, "pre_existing_marker", H5P_DEFAULT) > 0;
+    H5Fclose(fid);
+    return found;
+}
+
+// Restores the global policy whatever the test does, so one failure cannot leak the
+// setting into every later test in this binary.
+class Force_New_File_Guard
+{
+public:
+    Force_New_File_Guard() : _prev(HDF5_IO::inst()->get_always_force_new_file()) {}
+    ~Force_New_File_Guard() { HDF5_IO::inst()->set_always_force_new_file(_prev); }
+private:
+    bool _prev;
+};
+} // namespace
+
+TEST_F(HDF5_IO_Test, ForceNewFile_DefaultsToOff)
+{
+    EXPECT_FALSE(io()->get_always_force_new_file());
+}
+
+TEST_F(HDF5_IO_Test, ForceNewFile_SetterRoundTrips)
+{
+    Force_New_File_Guard guard;
+    io()->set_always_force_new_file(true);
+    EXPECT_TRUE(io()->get_always_force_new_file());
+    io()->set_always_force_new_file(false);
+    EXPECT_FALSE(io()->get_always_force_new_file());
+}
+
+// Baseline: without the policy, an existing file is reopened and its contents survive.
+TEST_F(HDF5_IO_Test, ForceNewFile_OffReopensExistingFileInPlace)
+{
+    Force_New_File_Guard guard;
+    io()->set_always_force_new_file(false);
+
+    const std::string path = tmp("reopen_me.h5");
+    write_marker_h5(path);
+    ASSERT_TRUE(marker_present(path));
+
+    ASSERT_TRUE(io()->start_save_seq(path, false, false));
+    io()->end_save_seq();
+
+    EXPECT_TRUE(marker_present(path)) << "existing content should have been kept";
+}
+
+// The policy turns that same call into a delete-and-create.
+TEST_F(HDF5_IO_Test, ForceNewFile_OnReplacesExistingFile)
+{
+    Force_New_File_Guard guard;
+
+    const std::string path = tmp("replace_me.h5");
+    write_marker_h5(path);
+    ASSERT_TRUE(marker_present(path));
+
+    io()->set_always_force_new_file(true);
+    ASSERT_TRUE(io()->start_save_seq(path, false, false));
+    io()->end_save_seq();
+
+    EXPECT_TRUE(std::filesystem::exists(path)) << "a fresh file should have been created";
+    EXPECT_FALSE(marker_present(path)) << "old content should be gone";
+}
+
+// An explicit per-call force_new_file=true must keep working with the policy on.
+TEST_F(HDF5_IO_Test, ForceNewFile_OnAgreesWithAnExplicitPerCallForce)
+{
+    Force_New_File_Guard guard;
+
+    const std::string path = tmp("explicit_force.h5");
+    write_marker_h5(path);
+
+    io()->set_always_force_new_file(true);
+    ASSERT_TRUE(io()->start_save_seq(path, true, false));
+    io()->end_save_seq();
+
+    EXPECT_FALSE(marker_present(path));
+}
+
+// The exemption that keeps quantification working: open_file_only must still attach to
+// the existing file and must NOT delete it.
+TEST_F(HDF5_IO_Test, ForceNewFile_DoesNotApplyToOpenFileOnly)
+{
+    Force_New_File_Guard guard;
+
+    const std::string path = tmp("open_only.h5");
+    write_marker_h5(path);
+    ASSERT_TRUE(marker_present(path));
+
+    io()->set_always_force_new_file(true);
+    ASSERT_TRUE(io()->start_save_seq(path, false, true))
+        << "open_file_only must still open the pre-existing file";
+    io()->end_save_seq();
+
+    EXPECT_TRUE(marker_present(path))
+        << "open_file_only must not delete output this run already wrote";
+}
+
+// open_file_only on a file that does not exist still fails rather than creating one,
+// with the policy on.
+TEST_F(HDF5_IO_Test, ForceNewFile_OpenFileOnlyStillFailsWhenMissing)
+{
+    Force_New_File_Guard guard;
+    io()->set_always_force_new_file(true);
+
+    const std::string path = tmp("never_created.h5");
+    EXPECT_FALSE(io()->start_save_seq(path, false, true));
+    EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+// With the policy on, creating a file that does not exist yet is still fine (the
+// std::filesystem::remove of a missing path must not be treated as an error).
+TEST_F(HDF5_IO_Test, ForceNewFile_OnCreatesWhenNoFileExists)
+{
+    Force_New_File_Guard guard;
+    io()->set_always_force_new_file(true);
+
+    const std::string path = tmp("brand_new.h5");
+    ASSERT_FALSE(std::filesystem::exists(path));
+    ASSERT_TRUE(io()->start_save_seq(path, false, false));
+    io()->end_save_seq();
+    EXPECT_TRUE(std::filesystem::exists(path));
+}
