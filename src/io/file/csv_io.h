@@ -51,6 +51,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #define CSV_IO_H
 
 #include <fstream>
+#include <cmath>
 
 #include "data_struct/spectra.h"
 #include "data_struct/element_info.h"
@@ -405,6 +406,37 @@ namespace csv
             return false;
         }
 
+        // The calibration curves below were built from the standards' ion chamber
+        // counts, while each row divides by its own dataset's ion chamber counts.
+        // Those counts are amplifier output, so when the standard and the dataset ran
+        // at different sensitivities the two do not cancel and the quantified values
+        // come out scaled by (standard A/V) / (dataset A/V). Capture the standards'
+        // setting here so the rows can correct for it.
+        // Only meaningful if every standard used the same setting; otherwise there is
+        // no single factor to apply and the correction is skipped.
+        data_struct::Amp_Sensitivity<T_real> std_amps;
+        bool std_amps_consistent = true;
+        bool first_std = true;
+        for (const auto& itr : detector->quantification_standards)
+        {
+            if (first_std)
+            {
+                std_amps = itr.second.amp_sens;
+                first_std = false;
+            }
+            else if (std_amps != itr.second.amp_sens)
+            {
+                std_amps_consistent = false;
+            }
+        }
+        if (false == std_amps_consistent)
+        {
+            logW << "Quantification standards do not agree on amplifier sensitivity; "
+                 << "skipping the standard-vs-dataset amp correction in " << path << "\n";
+        }
+        const T_real std_us_apv = std_amps_consistent ? std_amps.us_amps_per_volt() : (T_real)-1.0;
+        const T_real std_ds_apv = std_amps_consistent ? std_amps.ds_amps_per_volt() : (T_real)-1.0;
+
         std::ofstream file_stream(path);
         if (file_stream.is_open())
         {
@@ -418,8 +450,10 @@ namespace csv
                 file_stream << " US_IC[cts/s]:, " << itr.second.US_IC << "\n";
                 file_stream << " US_FM[cts/s]:, " << itr.second.US_FM << "\n";
                 file_stream << " DS_IC[cts/s]:, " << itr.second.DS_IC << "\n";
-                file_stream << " US_AMPS[num,unit]:, " << detector->fit_params_override_dict.us_amp_sens_num << ","<< detector->fit_params_override_dict.us_amp_sens_unit << "\n";
-                file_stream << " DS_AMPS[num,unit]:, " << detector->fit_params_override_dict.ds_amp_sens_num << "," << detector->fit_params_override_dict.ds_amp_sens_unit << "\n";
+                // the standard's own amplifier settings, which can differ from the
+                // dataset's; the element values below are corrected for that difference
+                file_stream << " US_AMPS[num,unit]:, " << itr.second.amp_sens.us_num << "," << itr.second.amp_sens.us_unit << "\n";
+                file_stream << " DS_AMPS[num,unit]:, " << itr.second.amp_sens.ds_num << "," << itr.second.amp_sens.ds_unit << "\n";
                 file_stream << "\n\n";
             }
             file_stream << "beryllium_window_thickness : " << detector->beryllium_window_thickness << "\n";
@@ -489,8 +523,6 @@ namespace csv
                         T_real ds_ic = 1.0e-10;
                         T_real real_time = 1.0e-10;
                         T_real live_time = 1.0e-10;
-                        T_real us_sensfactor = 1.0e-10;
-                        T_real ds_sensfactor = 1.0e-10;
                         if (itr.second.contains("roi_pixels"))
                         {
                             roi_pixels = itr.second.at("roi_pixels").value;
@@ -519,22 +551,48 @@ namespace csv
                         {
                             live_time = itr.second.at("live_time").value;
                         }
-                        if (itr.second.contains("US_sensfactor"))
+                        // Correct for the standard having run at a different amplifier
+                        // sensitivity than this row's dataset. Each row carries its own
+                        // dataset's setting (US_num/US_unit written during roi processing),
+                        // so a csv covering several datasets gets a per row factor.
+                        // Stays 1.0 when the settings match or either side is unknown.
+                        T_real us_amp_factor = (T_real)1.0;
+                        T_real ds_amp_factor = (T_real)1.0;
+                        if (itr.second.contains("US_num") && itr.second.contains("US_unit") && std_us_apv > (T_real)0.0)
                         {
-                            us_sensfactor = itr.second.at("US_sensfactor").value;
+                            T_real ds_us_apv = data_struct::amp_sens_to_amps_per_volt_idx<T_real>(
+                                itr.second.at("US_num").value, (int)std::lround(itr.second.at("US_unit").value));
+                            if (ds_us_apv > (T_real)0.0)
+                            {
+                                us_amp_factor = std_us_apv / ds_us_apv;
+                            }
                         }
-                        if (itr.second.contains("DS_sensfactor"))
+                        if (itr.second.contains("DS_num") && itr.second.contains("DS_unit") && std_ds_apv > (T_real)0.0)
                         {
-                            ds_sensfactor = itr.second.at("DS_sensfactor").value;
+                            T_real ds_ds_apv = data_struct::amp_sens_to_amps_per_volt_idx<T_real>(
+                                itr.second.at("DS_num").value, (int)std::lround(itr.second.at("DS_unit").value));
+                            if (ds_ds_apv > (T_real)0.0)
+                            {
+                                ds_amp_factor = std_ds_apv / ds_ds_apv;
+                            }
                         }
-
-
+                        // only the ion chamber actually being normalized by is corrected;
+                        // SR_CURRENT and "Counts Per Sec" do not come through these amps
+                        T_real amp_factor = (T_real)1.0;
+                        if (n_itr.second == STR_US_IC)
+                        {
+                            amp_factor = us_amp_factor;
+                        }
+                        else if (n_itr.second == STR_DS_IC)
+                        {
+                            amp_factor = ds_amp_factor;
+                        }
 
                         file_stream << itr.first << ",";
                         file_stream << ds_ic << ","; // ds_ic
-                        file_stream << ds_sensfactor << ","; // ds_IC_amp_factor //  file_stream << translate_sens_unit<T_real>(int(itr.second.at(e_itr).value)) << ",";
+                        file_stream << ds_amp_factor << ","; // ds_IC_amp_factor: standard/dataset sensitivity ratio
                         file_stream << us_ic << ","; // us_ic
-                        file_stream << us_sensfactor << ","; // us_IC_amp_factor //  file_stream << translate_sens_unit<T_real>(int(itr.second.at(e_itr).value)) << ",";
+                        file_stream << us_amp_factor << ","; // us_IC_amp_factor: standard/dataset sensitivity ratio
                         file_stream << live_time << ","; // live_time
                         file_stream << real_time << ","; // real_time
                         file_stream << roi_pixels << ","; // roi_pixels
@@ -564,7 +622,7 @@ namespace csv
                                         e_cal_val = m_calib_curve->at(idx).calib_curve_val;
                                     }
                                 }
-                                T_real val = itr.second.at(e_itr).value / normalizer / e_cal_val;
+                                T_real val = itr.second.at(e_itr).value / normalizer / e_cal_val * amp_factor;
                                 file_stream << val << ",";
                             }
                             else

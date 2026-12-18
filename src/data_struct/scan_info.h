@@ -131,6 +131,66 @@ TEMPLATE_STRUCT_DLL_EXPORT Scan_Meta_Info<double>;
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
 /**
+ * @brief Multiplier converting an amplifier sensitivity unit into A/V.
+ *
+ * Mirrors the EPICS mbbo menu ordering used elsewhere: pA/V, nA/V, uA/V, mA/V.
+ * Returns -1 for an unrecognized or empty unit.
+ */
+inline double amp_sens_unit_to_amps_per_volt(const std::string& unit)
+{
+    if (unit == "pA/V") return 1.0e-12;
+    if (unit == "nA/V") return 1.0e-9;
+    if (unit == "uA/V") return 1.0e-6;
+    if (unit == "mA/V") return 1.0e-3;
+    return -1.0;
+}
+
+// Same, from the menu index that gets stored in fit parameters / hdf5
+// (see translate_back_sens_unit): 0 pA/V, 1 nA/V, 2 uA/V, 3 mA/V.
+inline double amp_sens_unit_idx_to_amps_per_volt(int unit_idx)
+{
+    switch (unit_idx)
+    {
+    case 0: return 1.0e-12;
+    case 1: return 1.0e-9;
+    case 2: return 1.0e-6;
+    case 3: return 1.0e-3;
+    default: break;
+    }
+    return -1.0;
+}
+
+/**
+ * @brief Combine a sensitivity number and unit into a single A/V value.
+ *
+ * Returns -1 when either part is unknown, so callers can tell "no amp recorded"
+ * from a real sensitivity and skip any correction that depends on it.
+ */
+template<typename T_real>
+T_real amp_sens_to_amps_per_volt(T_real num, const std::string& unit)
+{
+    double mult = amp_sens_unit_to_amps_per_volt(unit);
+    if (num < (T_real)0.0 || mult <= 0.0)
+    {
+        return (T_real)-1.0;
+    }
+    return (T_real)(num * mult);
+}
+
+template<typename T_real>
+T_real amp_sens_to_amps_per_volt_idx(T_real num, int unit_idx)
+{
+    double mult = amp_sens_unit_idx_to_amps_per_volt(unit_idx);
+    if (num < (T_real)0.0 || mult <= 0.0)
+    {
+        return (T_real)-1.0;
+    }
+    return (T_real)(num * mult);
+}
+
+//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
+/**
  * @brief Up/downstream amplifier sensitivities belonging to one scan.
  *
  * Values are already translated out of the EPICS mbbo representation: us_num is
@@ -157,6 +217,18 @@ struct DLL_EXPORT Amp_Sensitivity
     bool has_ds_num() const { return ds_num >= (T_real)0.0; }
     bool has_us_unit() const { return us_unit.length() > 0; }
     bool has_ds_unit() const { return ds_unit.length() > 0; }
+
+    // Sensitivity expressed in A/V, so two settings recorded with different units
+    // can be compared or divided. Returns -1 when the number or unit is unknown.
+    T_real us_amps_per_volt() const { return amp_sens_to_amps_per_volt<T_real>(us_num, us_unit); }
+    T_real ds_amps_per_volt() const { return amp_sens_to_amps_per_volt<T_real>(ds_num, ds_unit); }
+
+    bool operator==(const Amp_Sensitivity<T_real>& rhs) const
+    {
+        return us_num == rhs.us_num && us_unit == rhs.us_unit
+            && ds_num == rhs.ds_num && ds_unit == rhs.ds_unit;
+    }
+    bool operator!=(const Amp_Sensitivity<T_real>& rhs) const { return !(*this == rhs); }
 
     T_real us_num;
     std::string us_unit;

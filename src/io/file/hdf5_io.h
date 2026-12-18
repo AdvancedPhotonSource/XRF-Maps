@@ -6107,7 +6107,9 @@ public:
             _close_h5_objects(close_map);
             return false;
         }
-        detector->fit_params_override_dict.us_amp_sens_unit = std::string(tmp_char, 255);
+        // the hdf5 string is NUL padded to its full width; stop at the first NUL
+        // or the unit compares unequal to "nA/V" and reads back as unknown
+        detector->fit_params_override_dict.us_amp_sens_unit = std::string(tmp_char);
         detector->fit_params_override_dict.us_amp_sens_unit.erase(std::remove_if(detector->fit_params_override_dict.us_amp_sens_unit.begin(), detector->fit_params_override_dict.us_amp_sens_unit.end(), ::isspace), detector->fit_params_override_dict.us_amp_sens_unit.end());
 
 
@@ -6155,7 +6157,9 @@ public:
             _close_h5_objects(close_map);
             return false;
         }
-        detector->fit_params_override_dict.ds_amp_sens_unit = std::string(tmp_char,255);
+        // the hdf5 string is NUL padded to its full width; stop at the first NUL
+        // or the unit compares unequal to "nA/V" and reads back as unknown
+        detector->fit_params_override_dict.ds_amp_sens_unit = std::string(tmp_char);
         detector->fit_params_override_dict.ds_amp_sens_unit.erase(std::remove_if(detector->fit_params_override_dict.ds_amp_sens_unit.begin(), detector->fit_params_override_dict.ds_amp_sens_unit.end(), ::isspace), detector->fit_params_override_dict.ds_amp_sens_unit.end());
 
 
